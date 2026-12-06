@@ -1,0 +1,11 @@
+{
+  "name": "Display Sleep",
+  "description": "Instantly put all monitors into DPMS sleep mode from the GNOME Quick Settings menu and wake immediately on any keypress or mouse input (GNOME 50/51+).",
+  "shell-version": [
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/aol-/display-sleep",
+  "uuid": "display-sleep@yuup.com",
+  "version": 2
+}
