@@ -1,27 +1,26 @@
 # Display Sleep (`display-sleep@yuup.com`)
 
-GNOME Shell 50 / 51+ Quick Settings extension that adds a **Sleep Displays** button to put all monitors into DPMS standby via `org.gnome.Mutter.DisplayConfig.PowerSaveMode`, with compositor-level wake-on-input via `Meta.IdleMonitor.add_user_active_watch`.
+GNOME Shell 50 / 51+ Quick Settings extension that adds a **Sleep Displays** button to put all monitors into deep hardware DPMS sleep (`org.gnome.Mutter.DisplayConfig.PowerSaveMode = 3` / `Off`), lock them asleep against spurious non-physical wakes, and wake them **only** on genuine physical mouse or physical keyboard input.
 
 ## Why?
 
-Setting `org.gnome.Mutter.DisplayConfig.PowerSaveMode = 1` directly bypasses `gsd-power`, so Mutter latches the displays asleep without automatically clearing `PowerSaveMode` back to `0` on keypress or mouse movement.
+1. Setting `org.gnome.Mutter.DisplayConfig.PowerSaveMode` directly bypasses `gsd-power`, so Mutter does not clear `PowerSaveMode` back to `0` on user input unless an explicit wake watch is armed.
+2. Relying on `Meta.IdleMonitor.add_user_active_watch` causes false wakes after 30–120 minutes because Mutter's `event_callback` resets `Meta.IdleMonitor` on *any* non-`ENTER`/`LEAVE` Clutter event — including wireless mouse power-save disconnects (`DEVICE_REMOVED`), DisplayPort/HDMI ALSA jack switches, virtual devices (`ydotoold`, XTEST, RemoteDesktop), `UPower` property updates, and 1px optical sensor micro-jitter.
 
-**Display Sleep v1.1.0** solves this cleanly:
-- Waits `650ms` after clicking **Sleep Displays** so pointer release and Quick Settings menu close do not immediately wake the monitors.
-- Arms a one-shot `global.backend.get_core_idle_monitor().add_user_active_watch(...)` after `350ms` so **any keypress or mouse movement** immediately resets `PowerSaveMode = 0` (with a `300ms` follow-up verification).
-- Subscribes to `PropertiesChanged` on `org.gnome.Mutter.DisplayConfig` to clean up watches if displays wake externally.
-- Pairs with [gnome-wayland-idle-watcher](https://github.com/aol-/gnome-wayland-idle-watcher) (`v1.2.0+`) as an external `PowerSaveMode` wake failsafe.
+**Display Sleep v1.2.0** solves both problems cleanly:
+- Uses `PowerSaveMode = 3` (`Off` — deep hardware DPMS sleep) instead of shallow standby (`1`).
+- Inspects `Clutter.Stage` `captured-event` source devices against `/sys/class/input/event*` (`bustype`, `phys`, non-virtual sysfs path) so **only real physical keyboard key presses or intentional physical mouse clicks/scrolls/movement (`>= 16px`)** wake the displays.
+- Blocks spurious external `PowerSaveMode = 0` resets while sleeping by automatically re-asserting `PowerSaveMode = 3` unless a physical mouse/keyboard wake occurred.
+- Coordinates seamlessly with [gnome-wayland-idle-watcher](https://github.com/aol-/gnome-wayland-idle-watcher) (`v1.3.0+`) via `$XDG_RUNTIME_DIR/yuup-display-physical-wake` as a kernel `evdev` physical-only deep-sleep guardian and wake failsafe.
 
 ## Installation
 
 ### Option 1: Install from `.shell-extension.zip` (Recommended)
-Download `display-sleep@yuup.com.shell-extension.zip` from [labs.yuup.com](https://yuup.com/labs) or [GitHub Releases](https://github.com/aol-/display-sleep/releases/latest) and run:
-
 ```bash
-gnome-extensions install --force display-sleep@yuup.com.shell-extension.zip
+gnome-extensions install --force dist/display-sleep@yuup.com.shell-extension.zip
 ```
 
-Log out and log back in on Wayland so GNOME Shell loads the updated extension, then enable it:
+Log out and log back in on Wayland so GNOME Shell loads the updated ESM module, then ensure it is enabled:
 
 ```bash
 gnome-extensions enable display-sleep@yuup.com
