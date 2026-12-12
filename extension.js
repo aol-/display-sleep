@@ -62,6 +62,49 @@ function getPhysicalWakeStampPath() {
     return GLib.build_filenamev([runtimeDir, 'yuup-display-physical-wake']);
 }
 
+function getSleepStatePath() {
+    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
+    return GLib.build_filenamev([runtimeDir, 'yuup-display-sleep-state']);
+}
+
+function isoTimestampNow() {
+    const dt = GLib.DateTime.new_now_local();
+    return dt ? (dt.format_iso8601() ?? '') : new Date().toISOString();
+}
+
+function writeSleepState(state) {
+    try {
+        GLib.file_set_contents(getSleepStatePath(), `${state} ${isoTimestampNow()}\n`);
+    } catch (e) {
+        console.error('[display-sleep] Failed to write sleep state:', e);
+    }
+}
+
+function runUserHook(hookName, eventName) {
+    try {
+        const configDir = GLib.get_user_config_dir() ||
+            GLib.build_filenamev([GLib.get_home_dir(), '.config']);
+        const hookPath = GLib.build_filenamev([configDir, 'display-sleep', hookName]);
+        if (!GLib.file_test(hookPath, GLib.FileTest.IS_EXECUTABLE))
+            return;
+
+        const ts = isoTimestampNow();
+        const proc = Gio.Subprocess.new(
+            [hookPath, eventName, ts],
+            Gio.SubprocessFlags.NONE
+        );
+        proc.wait_async(null, (source, res) => {
+            try {
+                source.wait_finish(res);
+            } catch (err) {
+                console.error(`[display-sleep] Hook ${hookName} failed:`, err);
+            }
+        });
+    } catch (e) {
+        console.error(`[display-sleep] Failed to launch hook ${hookName}:`, e);
+    }
+}
+
 function PosixUid() {
     try {
         const creds = new Gio.Credentials();
@@ -174,6 +217,7 @@ export default class DisplaySleepExtension extends Extension {
             this._sleeping = false;
             this._wakeArmed = false;
             writePhysicalWakeStamp();
+            writeSleepState('awake');
             this._setPowerSaveMode(0);
         }
 
@@ -329,6 +373,8 @@ export default class DisplaySleepExtension extends Extension {
                             this._sleeping = false;
                             this._clearTimers();
                             this._disconnectStageWatch();
+                            writeSleepState('awake');
+                            runUserHook('on-wake', 'wake');
                             return GLib.SOURCE_REMOVE;
                         }
 
@@ -363,6 +409,8 @@ export default class DisplaySleepExtension extends Extension {
             this._sleepStartedUs = GLib.get_monotonic_time();
             this._setPowerSaveMode(DEEP_SLEEP_MODE, ok => {
                 if (ok) {
+                    writeSleepState('sleeping');
+                    runUserHook('on-sleep', 'sleep');
                     this._armWakeWatch();
                 } else {
                     this._sleeping = false;
@@ -402,6 +450,8 @@ export default class DisplaySleepExtension extends Extension {
         this._clearTimers();
         this._disconnectStageWatch();
         writePhysicalWakeStamp();
+        writeSleepState('awake');
+        runUserHook('on-wake', 'wake');
 
         this._setPowerSaveMode(0, ok => {
             if (!ok)
