@@ -128,7 +128,7 @@ function readAsciiFile(path) {
 function writePhysicalWakeStamp() {
     try {
         const nowUs = GLib.get_monotonic_time();
-        GLib.file_set_contents(getPhysicalWakeStampPath(), `${nowUs}\n`);
+        GLib.file_set_contents(getPhysicalWakeStampPath(), `${nowUs} physical\n`);
     } catch (e) {
         console.error('[display-sleep] Failed to write physical wake stamp:', e);
     }
@@ -200,7 +200,8 @@ export default class DisplaySleepExtension extends Extension {
         );
 
         this._indicator = new DisplaySleepIndicator(() => this._triggerSleep());
-        Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
+        Main.panel.statusArea.quickSettings?.addExternalIndicator(this._indicator);
+        this._syncInitialPowerSaveMode();
     }
 
     disable() {
@@ -213,18 +214,46 @@ export default class DisplaySleepExtension extends Extension {
             this._propsSignalId = 0;
         }
 
-        if (this._sleeping) {
-            this._sleeping = false;
-            this._wakeArmed = false;
-            writePhysicalWakeStamp();
-            writeSleepState('awake');
-            this._setPowerSaveMode(0);
-        }
+        // Never wake sleeping displays or write a physical wake stamp in disable():
+        // GNOME Shell calls disable() during session-mode transitions (e.g. ScreenShield
+        // 'unlock-dialog' blanking/locking) and extension rebasing while monitors are asleep.
+        this._sleeping = false;
+        this._wakeArmed = false;
 
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
         }
+    }
+
+    _syncInitialPowerSaveMode() {
+        Gio.DBus.session.call(
+            DISPLAY_CONFIG_BUS,
+            DISPLAY_CONFIG_PATH,
+            DBUS_PROPS_IFACE,
+            'Get',
+            new GLib.Variant('(ss)', [DISPLAY_CONFIG_BUS, 'PowerSaveMode']),
+            new GLib.VariantType('(v)'),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    if (!this._propsSignalId)
+                        return;
+                    const [variant] = conn.call_finish(res).deep_unpack();
+                    if (variant !== 0 && !this._sleeping) {
+                        this._sleeping = true;
+                        this._sleepStartedUs = GLib.get_monotonic_time();
+                        if (variant !== DEEP_SLEEP_MODE)
+                            this._setPowerSaveMode(DEEP_SLEEP_MODE);
+                        this._armWakeWatch(true);
+                    }
+                } catch (e) {
+                    console.error('[display-sleep] Failed to query initial PowerSaveMode:', e);
+                }
+            }
+        );
     }
 
     _clearTimers() {
@@ -384,6 +413,14 @@ export default class DisplaySleepExtension extends Extension {
                         return GLib.SOURCE_REMOVE;
                     }
                 );
+            } else if (mode !== 0 && !this._sleeping) {
+                // Attach to external display sleep (e.g. idle blanking) without firing on-sleep hook.
+                this._sleeping = true;
+                this._sleepStartedUs = GLib.get_monotonic_time();
+                if (mode !== DEEP_SLEEP_MODE)
+                    this._setPowerSaveMode(DEEP_SLEEP_MODE);
+                writeSleepState('sleeping');
+                this._armWakeWatch(false);
             } else if (mode !== 0 && mode !== DEEP_SLEEP_MODE && this._sleeping) {
                 // Upgrade shallow standby/suspend modes to deep hardware DPMS Off.
                 this._setPowerSaveMode(DEEP_SLEEP_MODE);
@@ -420,17 +457,15 @@ export default class DisplaySleepExtension extends Extension {
         });
     }
 
-    _armWakeWatch() {
+    _armWakeWatch(immediate = false) {
         if (this._armWakeTimeoutId) {
             GLib.Source.remove(this._armWakeTimeoutId);
             this._armWakeTimeoutId = 0;
         }
 
-        // Brief settle window so DPMS off transition jitter does not trigger immediate wake.
-        this._armWakeTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_ARM_DELAY_MS, () => {
-            this._armWakeTimeoutId = 0;
+        const connectStage = () => {
             if (!this._sleeping)
-                return GLib.SOURCE_REMOVE;
+                return;
 
             this._disconnectStageWatch();
             this._wakeArmed = true;
@@ -441,6 +476,17 @@ export default class DisplaySleepExtension extends Extension {
                     this._wakeDisplays();
                 return Clutter.EVENT_PROPAGATE;
             });
+        };
+
+        if (immediate) {
+            connectStage();
+            return;
+        }
+
+        // Brief settle window so DPMS off transition jitter does not trigger immediate wake.
+        this._armWakeTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_ARM_DELAY_MS, () => {
+            this._armWakeTimeoutId = 0;
+            connectStage();
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -462,6 +508,13 @@ export default class DisplaySleepExtension extends Extension {
                 return GLib.SOURCE_REMOVE;
             });
         });
+
+        if (Main.screenShield?.active) {
+            if (Main.screenShield.locked)
+                Main.screenShield._wakeUpScreen?.();
+            else
+                Main.screenShield.deactivate(false);
+        }
     }
 
     _verifyAwake() {

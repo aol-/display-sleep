@@ -1,11 +1,15 @@
 {
   "name": "Display Sleep",
   "description": "Instantly put all monitors into deep DPMS sleep (Off) from the GNOME Quick Settings menu and keep them asleep until physically awoken by mouse or keyboard (GNOME 50/51+).",
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ],
   "shell-version": [
     "50",
     "51"
   ],
   "url": "https://github.com/aol-/display-sleep",
   "uuid": "display-sleep@yuup.com",
-  "version": 4
+  "version": 5
 }

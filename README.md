@@ -7,11 +7,12 @@ GNOME Shell 50 / 51+ Quick Settings extension that adds a **Sleep Displays** but
 1. Setting `org.gnome.Mutter.DisplayConfig.PowerSaveMode` directly bypasses `gsd-power`, so Mutter does not clear `PowerSaveMode` back to `0` on user input unless an explicit wake watch is armed.
 2. Relying on `Meta.IdleMonitor.add_user_active_watch` causes false wakes after 30–120 minutes because Mutter's `event_callback` resets `Meta.IdleMonitor` on *any* non-`ENTER`/`LEAVE` Clutter event — including wireless mouse power-save disconnects (`DEVICE_REMOVED`), DisplayPort/HDMI ALSA jack switches, virtual devices (`ydotoold`, XTEST, RemoteDesktop), `UPower` property updates, and 1px optical sensor micro-jitter.
 
-**Display Sleep v1.3.0** solves both problems cleanly:
+**Display Sleep v1.3.1** solves both problems cleanly:
 - Uses `PowerSaveMode = 3` (`Off` — deep hardware DPMS sleep) instead of shallow standby (`1`).
-- Inspects `Clutter.Stage` `captured-event` source devices against `/sys/class/input/event*` (`bustype`, `phys`, non-virtual sysfs path) so **only real physical keyboard key presses or intentional physical mouse clicks/scrolls/movement (`>= 16px`)** wake the displays.
-- Blocks spurious external `PowerSaveMode = 0` resets while sleeping by automatically re-asserting `PowerSaveMode = 3` unless a physical mouse/keyboard wake occurred.
-- Coordinates seamlessly with [gnome-wayland-idle-watcher](https://github.com/aol-/gnome-wayland-idle-watcher) (`v1.3.0+`) via `$XDG_RUNTIME_DIR/yuup-display-physical-wake` as a kernel `evdev` physical-only deep-sleep guardian and wake failsafe.
+- Declares `"session-modes": ["user", "unlock-dialog"]` and never wakes displays or spoofs a physical wake stamp in `disable()`, so GNOME's 5-minute `ScreenShield` activation never disables the extension or wakes sleeping monitors onto a black curtain.
+- Inspects `Clutter.Stage` `captured-event` source devices against `/sys/class/input/event*` (`bustype`, `phys`, non-virtual sysfs path) so **only real physical keyboard key presses or intentional physical mouse clicks/scrolls/movement (`>= 16px`)** wake the displays (dismissing `ScreenShield` cleanly on physical wake).
+- Attaches to active DPMS sleep on `enable()` and blocks spurious external `PowerSaveMode = 0` resets while sleeping by automatically re-asserting `PowerSaveMode = 3` unless a physical mouse/keyboard wake occurred.
+- Coordinates seamlessly with [gnome-wayland-idle-watcher](https://github.com/aol-/gnome-wayland-idle-watcher) (`v1.3.1+`) via tagged `$XDG_RUNTIME_DIR/yuup-display-physical-wake` stamps as a kernel `evdev` physical-only deep-sleep guardian and wake failsafe.
 - Exposes sleep state at `$XDG_RUNTIME_DIR/yuup-display-sleep-state` (`sleeping <ISO-8601>` / `awake <ISO-8601>`) and asynchronously executes optional XDG user hooks (`$XDG_CONFIG_HOME/display-sleep/on-sleep` and `$XDG_CONFIG_HOME/display-sleep/on-wake`, passed `<sleep|wake> <ISO-8601>`) when displays enter manual deep sleep or wake on physical input — ideal for arming overnight jobs or automations when clicking **Sleep Displays**.
 
 ## Installation
