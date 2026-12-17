@@ -67,6 +67,16 @@ function getSleepStatePath() {
     return GLib.build_filenamev([runtimeDir, 'yuup-display-sleep-state']);
 }
 
+function unpackPowerSaveMode(val) {
+    let cur = val;
+    while (cur instanceof GLib.Variant)
+        cur = cur.deep_unpack();
+    if (typeof cur !== 'number' && typeof cur !== 'bigint')
+        return null;
+    const num = Number(cur);
+    return Number.isFinite(num) ? num : null;
+}
+
 function isoTimestampNow() {
     const dt = GLib.DateTime.new_now_local();
     return dt ? (dt.format_iso8601() ?? '') : new Date().toISOString();
@@ -241,11 +251,14 @@ export default class DisplaySleepExtension extends Extension {
                 try {
                     if (!this._propsSignalId)
                         return;
-                    const [variant] = conn.call_finish(res).deep_unpack();
-                    if (variant !== 0 && !this._sleeping) {
+                    const [rawVariant] = conn.call_finish(res).deep_unpack();
+                    const mode = unpackPowerSaveMode(rawVariant);
+                    if (mode === null)
+                        return;
+                    if (mode !== 0 && !this._sleeping) {
                         this._sleeping = true;
                         this._sleepStartedUs = GLib.get_monotonic_time();
-                        if (variant !== DEEP_SLEEP_MODE)
+                        if (mode !== DEEP_SLEEP_MODE)
                             this._setPowerSaveMode(DEEP_SLEEP_MODE);
                         this._armWakeWatch(true);
                     }
@@ -329,7 +342,7 @@ export default class DisplaySleepExtension extends Extension {
 
     _isPhysicalWakeEvent(event) {
         const flags = event.get_flags?.() ?? 0;
-        if (flags & (Clutter.EventFlags.FLAG_SYNTHETIC | Clutter.EventFlags.FLAG_INPUT_METHOD))
+        if (flags & Clutter.EventFlags.FLAG_SYNTHETIC)
             return false;
         if (event.is_pointer_emulated?.())
             return false;
@@ -359,16 +372,15 @@ export default class DisplaySleepExtension extends Extension {
             this._lastMotionUs = nowUs;
 
             let stepPx = 0;
-            if (typeof event.get_relative_motion === 'function') {
-                const [hasRel, dx, dy] = event.get_relative_motion();
-                if (hasRel)
-                    stepPx = Math.hypot(dx, dy);
-            }
-            if (stepPx === 0 && typeof event.get_coords === 'function') {
-                const [x, y] = event.get_coords();
-                if (this._lastCoords)
-                    stepPx = Math.hypot(x - this._lastCoords[0], y - this._lastCoords[1]);
-                this._lastCoords = [x, y];
+            try {
+                if (typeof event.get_coords === 'function') {
+                    const [x, y] = event.get_coords();
+                    if (this._lastCoords)
+                        stepPx = Math.hypot(x - this._lastCoords[0], y - this._lastCoords[1]);
+                    this._lastCoords = [x, y];
+                }
+            } catch {
+                // Ignore malformed motion coordinate queries
             }
 
             this._motionAccumPx += stepPx;
@@ -384,7 +396,9 @@ export default class DisplaySleepExtension extends Extension {
             const [, changed] = params.deep_unpack();
             if (!changed || !Object.prototype.hasOwnProperty.call(changed, 'PowerSaveMode'))
                 return;
-            const mode = changed.PowerSaveMode;
+            const mode = unpackPowerSaveMode(changed.PowerSaveMode);
+            if (mode === null)
+                return;
             if (mode === 0 && this._sleeping) {
                 // Defer briefly so any simultaneous physical wake stamp or event settles first.
                 if (this._reassertTimeoutId)
@@ -533,8 +547,9 @@ export default class DisplaySleepExtension extends Extension {
             null,
             (conn, res) => {
                 try {
-                    const [variant] = conn.call_finish(res).deep_unpack();
-                    if (variant !== 0 && !this._sleeping)
+                    const [rawVariant] = conn.call_finish(res).deep_unpack();
+                    const mode = unpackPowerSaveMode(rawVariant);
+                    if (mode !== null && mode !== 0 && !this._sleeping)
                         this._setPowerSaveMode(0);
                 } catch (e) {
                     console.error('[display-sleep] Failed to verify PowerSaveMode:', e);
