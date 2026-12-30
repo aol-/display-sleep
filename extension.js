@@ -1,5 +1,5 @@
 /*
- * Display Sleep for GNOME Shell 50/51+
+ * Display Sleep for GNOME Shell 47-51+
  * Adds a "Sleep Displays" quick button to the Quick Settings menu that puts all
  * monitors into deep DPMS sleep mode (PowerSaveMode = 3 / Off) via Mutter's
  * DisplayConfig D-Bus property, locks deep sleep against spurious non-physical
@@ -16,20 +16,25 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const DEEP_SLEEP_MODE = 3; // Mutter PowerSaveMode OFF (deep hardware DPMS sleep)
-const SLEEP_DELAY_MS = 650;
-const WAKE_ARM_DELAY_MS = 350;
-const WAKE_VERIFY_DELAY_MS = 300;
-const SPURIOUS_WAKE_RECHECK_MS = 150;
-const PHYSICAL_WAKE_GRACE_US = 2_500_000;
+export const DEEP_SLEEP_MODE = 3; // Mutter PowerSaveMode OFF (deep hardware DPMS sleep)
+export const SLEEP_DELAY_MS = 650;
+export const WAKE_ARM_DELAY_MS = 350;
+export const WAKE_VERIFY_DELAY_MS = 300;
+export const SPURIOUS_WAKE_RECHECK_MS = 150;
+export const PHYSICAL_WAKE_GRACE_US = 2_500_000;
+
+export const DEFAULT_HOOK_TIMEOUT_MS = 15_000;
+export const MIN_HOOK_TIMEOUT_MS = 200;
+export const MAX_HOOK_TIMEOUT_MS = 120_000;
+export const ALLOWED_HOOKS = new Set(['on-sleep', 'on-wake']);
 
 // Cumulative pointer travel required within MOTION_WINDOW_US to count as intentional
 // physical mouse movement (filters 1-3px high-DPI optical sensor micro-jitter).
-const MOTION_WAKE_THRESHOLD_PX = 16;
-const MOTION_WINDOW_US = 1_500_000;
+export const MOTION_WAKE_THRESHOLD_PX = 16;
+export const MOTION_WINDOW_US = 1_500_000;
 
 // Linux input bus types (linux/input.h)
-const PHYSICAL_BUS_TYPES = new Set([
+export const PHYSICAL_BUS_TYPES = new Set([
     0x0003, // BUS_USB (wired & 2.4GHz USB receivers)
     0x0005, // BUS_BLUETOOTH
     0x0011, // BUS_I8042 (PS/2 keyboards/touchpads)
@@ -37,7 +42,7 @@ const PHYSICAL_BUS_TYPES = new Set([
     0x001c, // BUS_SPI
 ]);
 
-const IGNORED_DEVICE_PATTERNS = [
+export const IGNORED_DEVICE_PATTERNS = [
     /power button/i,
     /sleep button/i,
     /lid switch/i,
@@ -57,70 +62,161 @@ const DISPLAY_CONFIG_BUS = 'org.gnome.Mutter.DisplayConfig';
 const DISPLAY_CONFIG_PATH = '/org/gnome/Mutter/DisplayConfig';
 const DBUS_PROPS_IFACE = 'org.freedesktop.DBus.Properties';
 
-function getPhysicalWakeStampPath() {
-    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
-    return GLib.build_filenamev([runtimeDir, 'yuup-display-physical-wake']);
-}
-
-function getSleepStatePath() {
-    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
-    return GLib.build_filenamev([runtimeDir, 'yuup-display-sleep-state']);
-}
-
-function unpackPowerSaveMode(val) {
-    let cur = val;
-    while (cur instanceof GLib.Variant)
-        cur = cur.deep_unpack();
-    if (typeof cur !== 'number' && typeof cur !== 'bigint')
-        return null;
-    const num = Number(cur);
-    return Number.isFinite(num) ? num : null;
-}
-
-function isoTimestampNow() {
-    const dt = GLib.DateTime.new_now_local();
-    return dt ? (dt.format_iso8601() ?? '') : new Date().toISOString();
-}
-
-function writeSleepState(state) {
-    try {
-        GLib.file_set_contents(getSleepStatePath(), `${state} ${isoTimestampNow()}\n`);
-    } catch (e) {
-        console.error('[display-sleep] Failed to write sleep state:', e);
-    }
-}
-
-function runUserHook(hookName, eventName) {
-    try {
-        const configDir = GLib.get_user_config_dir() ||
-            GLib.build_filenamev([GLib.get_home_dir(), '.config']);
-        const hookPath = GLib.build_filenamev([configDir, 'display-sleep', hookName]);
-        if (!GLib.file_test(hookPath, GLib.FileTest.IS_EXECUTABLE))
-            return;
-
-        const ts = isoTimestampNow();
-        const proc = Gio.Subprocess.new(
-            [hookPath, eventName, ts],
-            Gio.SubprocessFlags.NONE
-        );
-        proc.wait_async(null, (source, res) => {
-            try {
-                source.wait_finish(res);
-            } catch (err) {
-                console.error(`[display-sleep] Hook ${hookName} failed:`, err);
-            }
-        });
-    } catch (e) {
-        console.error(`[display-sleep] Failed to launch hook ${hookName}:`, e);
-    }
-}
-
 function PosixUid() {
     try {
         const creds = new Gio.Credentials();
         return creds.get_unix_user();
     } catch {
         return 1000;
+    }
+}
+
+export function isoTimestampNow() {
+    try {
+        const dt = GLib.DateTime.new_now_local();
+        if (dt)
+            return dt.format_iso8601() ?? new Date().toISOString();
+    } catch {
+        // Fallback below
+    }
+    return new Date().toISOString();
+}
+
+function sanitizeLogValue(value, seen = new Set(), depth = 0) {
+    if (value === null || value === undefined)
+        return value;
+    if (typeof value === 'boolean' || typeof value === 'string')
+        return value;
+    if (typeof value === 'number')
+        return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'bigint')
+        return value.toString();
+    if (value instanceof Error || value instanceof GLib.Error)
+        return value.message || String(value);
+    if (depth >= 4)
+        return '[max-depth]';
+    if (typeof value === 'object') {
+        if (typeof value.message === 'string' && typeof value.matches === 'function')
+            return value.message || String(value);
+        if (seen.has(value))
+            return '[circular]';
+        seen.add(value);
+        try {
+            if (Array.isArray(value))
+                return value.map(item => sanitizeLogValue(item, seen, depth + 1));
+            const out = {};
+            for (const key of Object.keys(value)) {
+                try {
+                    out[key] = sanitizeLogValue(value[key], seen, depth + 1);
+                } catch {
+                    out[key] = '[unreadable]';
+                }
+            }
+            return out;
+        } finally {
+            seen.delete(value);
+        }
+    }
+    return String(value);
+}
+
+let _logSink = null;
+
+export function setLogSink(fn) {
+    _logSink = typeof fn === 'function' ? fn : null;
+}
+
+export function logStructured(level, event, fields = {}) {
+    try {
+        const normalizedLevel = level === 'error' || level === 'warn' ? level : 'info';
+        const payload = {
+            ts: isoTimestampNow(),
+            level: normalizedLevel,
+            event: String(event || 'unknown'),
+        };
+        if (fields && typeof fields === 'object') {
+            for (const key of Object.keys(fields)) {
+                if (key === 'ts' || key === 'level' || key === 'event')
+                    continue;
+                try {
+                    payload[key] = sanitizeLogValue(fields[key]);
+                } catch {
+                    payload[key] = '[unreadable]';
+                }
+            }
+        }
+        const line = `[display-sleep] ${JSON.stringify(payload)}`;
+        if (_logSink)
+            _logSink(normalizedLevel, line);
+        else if (normalizedLevel === 'error')
+            console.error(line);
+        else if (normalizedLevel === 'warn')
+            console.warn(line);
+        else
+            console.log(line);
+        return line;
+    } catch {
+        // Logging must never crash GNOME Shell
+        try {
+            console.error(`[display-sleep] {"level":"error","event":"log_failed","orig":"${String(event)}"}`);
+        } catch {
+            // Give up silently
+        }
+        return '';
+    }
+}
+
+function isCancelledError(err) {
+    if (!err)
+        return false;
+    try {
+        if (typeof err.matches === 'function' && err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            return true;
+    } catch {
+        // Ignore
+    }
+    return err.code === Gio.IOErrorEnum?.CANCELLED;
+}
+
+export function getHookTimeoutMs() {
+    const raw = GLib.getenv('DISPLAY_SLEEP_HOOK_TIMEOUT_MS');
+    if (!raw || !/^\s*\d+\s*$/.test(raw))
+        return DEFAULT_HOOK_TIMEOUT_MS;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0)
+        return DEFAULT_HOOK_TIMEOUT_MS;
+    return Math.min(MAX_HOOK_TIMEOUT_MS, Math.max(MIN_HOOK_TIMEOUT_MS, parsed));
+}
+
+export function getPhysicalWakeStampPath() {
+    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
+    return GLib.build_filenamev([runtimeDir, 'yuup-display-physical-wake']);
+}
+
+export function getSleepStatePath() {
+    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
+    return GLib.build_filenamev([runtimeDir, 'yuup-display-sleep-state']);
+}
+
+export function unpackPowerSaveMode(val) {
+    let cur = val;
+    let depth = 0;
+    while (cur instanceof GLib.Variant && depth < 8) {
+        cur = cur.deep_unpack();
+        depth++;
+    }
+    if (typeof cur !== 'number' && typeof cur !== 'bigint')
+        return null;
+    const num = Number(cur);
+    return Number.isFinite(num) ? num : null;
+}
+
+function writeSleepState(state) {
+    try {
+        const path = getSleepStatePath();
+        GLib.file_set_contents(path, `${state} ${isoTimestampNow()}\n`);
+    } catch (e) {
+        logStructured('error', 'sleep_state_write_failed', {state, error: e});
     }
 }
 
@@ -140,11 +236,11 @@ function writePhysicalWakeStamp() {
         const nowUs = GLib.get_monotonic_time();
         GLib.file_set_contents(getPhysicalWakeStampPath(), `${nowUs} physical\n`);
     } catch (e) {
-        console.error('[display-sleep] Failed to write physical wake stamp:', e);
+        logStructured('error', 'wake_stamp_write_failed', {error: e});
     }
 }
 
-function hasRecentExternalPhysicalWake(sinceMonoUs) {
+export function hasRecentExternalPhysicalWake(sinceMonoUs) {
     const raw = readAsciiFile(getPhysicalWakeStampPath());
     if (!raw)
         return false;
@@ -171,18 +267,31 @@ class DisplaySleepIndicator extends QuickSettings.SystemIndicator {
     _init(onSleep) {
         super._init();
         this._toggle = new DisplaySleepToggle();
-        this._toggle.connect('clicked', onSleep);
+        this._clickedId = this._toggle.connect('clicked', onSleep);
         this.quickSettingsItems.push(this._toggle);
     }
 
     destroy() {
-        this.quickSettingsItems.forEach(item => item.destroy());
+        if (this._toggle && this._clickedId) {
+            this._toggle.disconnect(this._clickedId);
+            this._clickedId = 0;
+        }
+        if (Array.isArray(this.quickSettingsItems)) {
+            this.quickSettingsItems.forEach(item => item.destroy());
+            this.quickSettingsItems.length = 0;
+        }
+        this._toggle = null;
         super.destroy();
     }
 });
 
 export default class DisplaySleepExtension extends Extension {
     enable() {
+        if (this._enabled)
+            this.disable();
+
+        this._enabled = true;
+        this._cancellable = new Gio.Cancellable();
         this._timeoutId = 0;
         this._armWakeTimeoutId = 0;
         this._wakeVerifyTimeoutId = 0;
@@ -196,6 +305,7 @@ export default class DisplaySleepExtension extends Extension {
         this._lastMotionUs = 0;
         this._lastCoords = null;
         this._deviceCache = new Map();
+        this._activeHooks = new Map();
 
         this._propsSignalId = Gio.DBus.session.signal_subscribe(
             DISPLAY_CONFIG_BUS,
@@ -205,6 +315,8 @@ export default class DisplaySleepExtension extends Extension {
             DISPLAY_CONFIG_BUS,
             Gio.DBusSignalFlags.NONE,
             (_conn, _sender, _path, _iface, _signal, params) => {
+                if (!this._enabled)
+                    return;
                 this._onDisplayPropsChanged(params);
             }
         );
@@ -215,9 +327,18 @@ export default class DisplaySleepExtension extends Extension {
     }
 
     disable() {
+        this._enabled = false;
+
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+
         this._clearTimers();
+        this._cleanupHooks();
         this._disconnectStageWatch();
         this._deviceCache?.clear();
+        this._deviceCache = null;
 
         if (this._propsSignalId) {
             Gio.DBus.session.signal_unsubscribe(this._propsSignalId);
@@ -229,6 +350,7 @@ export default class DisplaySleepExtension extends Extension {
         // 'unlock-dialog' blanking/locking) and extension rebasing while monitors are asleep.
         this._sleeping = false;
         this._wakeArmed = false;
+        this._sleepStartedUs = 0;
 
         if (this._indicator) {
             this._indicator.destroy();
@@ -236,37 +358,24 @@ export default class DisplaySleepExtension extends Extension {
         }
     }
 
-    _syncInitialPowerSaveMode() {
-        Gio.DBus.session.call(
-            DISPLAY_CONFIG_BUS,
-            DISPLAY_CONFIG_PATH,
-            DBUS_PROPS_IFACE,
-            'Get',
-            new GLib.Variant('(ss)', [DISPLAY_CONFIG_BUS, 'PowerSaveMode']),
-            new GLib.VariantType('(v)'),
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null,
-            (conn, res) => {
-                try {
-                    if (!this._propsSignalId)
-                        return;
-                    const [rawVariant] = conn.call_finish(res).deep_unpack();
-                    const mode = unpackPowerSaveMode(rawVariant);
-                    if (mode === null)
-                        return;
-                    if (mode !== 0 && !this._sleeping) {
-                        this._sleeping = true;
-                        this._sleepStartedUs = GLib.get_monotonic_time();
-                        if (mode !== DEEP_SLEEP_MODE)
-                            this._setPowerSaveMode(DEEP_SLEEP_MODE);
-                        this._armWakeWatch(true);
-                    }
-                } catch (e) {
-                    console.error('[display-sleep] Failed to query initial PowerSaveMode:', e);
-                }
-            }
-        );
+    _clearTimer(key) {
+        if (this[key]) {
+            GLib.Source.remove(this[key]);
+            this[key] = 0;
+        }
+    }
+
+    _scheduleTimer(key, delayMs, callback) {
+        this._clearTimer(key);
+        if (!this._enabled)
+            return;
+        this[key] = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            this[key] = 0;
+            if (!this._enabled)
+                return GLib.SOURCE_REMOVE;
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _clearTimers() {
@@ -276,16 +385,235 @@ export default class DisplaySleepExtension extends Extension {
             '_wakeVerifyTimeoutId',
             '_reassertTimeoutId',
         ]) {
-            if (this[key]) {
-                GLib.Source.remove(this[key]);
-                this[key] = 0;
+            this._clearTimer(key);
+        }
+    }
+
+    _cleanupHooks() {
+        if (!this._activeHooks)
+            return;
+        for (const entry of this._activeHooks.values()) {
+            if (entry.timeoutId) {
+                GLib.Source.remove(entry.timeoutId);
+                entry.timeoutId = 0;
+            }
+            try {
+                entry.cancellable?.cancel();
+            } catch {
+                // Ignore cancellation cleanup errors
             }
         }
+        this._activeHooks.clear();
+    }
+
+    _runUserHook(hookName, eventName) {
+        if (!this._enabled)
+            return false;
+
+        if (!ALLOWED_HOOKS.has(hookName)) {
+            logStructured('warn', 'hook_skipped', {
+                hook: String(hookName),
+                event: eventName,
+                reason: 'invalid_hook_name',
+            });
+            return false;
+        }
+
+        try {
+            const configDir = GLib.getenv('XDG_CONFIG_HOME') ||
+                GLib.get_user_config_dir() ||
+                GLib.build_filenamev([GLib.get_home_dir(), '.config']);
+            const hookPath = GLib.build_filenamev([configDir, 'display-sleep', hookName]);
+
+            if (!GLib.file_test(hookPath, GLib.FileTest.EXISTS))
+                return false;
+
+            if (!GLib.file_test(hookPath, GLib.FileTest.IS_REGULAR)) {
+                logStructured('warn', 'hook_skipped', {
+                    hook: hookName,
+                    event: eventName,
+                    path: hookPath,
+                    reason: 'not_regular_file',
+                });
+                return false;
+            }
+
+            if (!GLib.file_test(hookPath, GLib.FileTest.IS_EXECUTABLE)) {
+                logStructured('warn', 'hook_skipped', {
+                    hook: hookName,
+                    event: eventName,
+                    path: hookPath,
+                    reason: 'not_executable',
+                });
+                return false;
+            }
+
+            if (this._activeHooks?.has(hookName)) {
+                logStructured('warn', 'hook_skipped', {
+                    hook: hookName,
+                    event: eventName,
+                    path: hookPath,
+                    reason: 'already_running',
+                });
+                return false;
+            }
+
+            const ts = isoTimestampNow();
+            const timeoutMs = getHookTimeoutMs();
+            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+            if (typeof launcher.set_stdin_file_path === 'function')
+                launcher.set_stdin_file_path('/dev/null');
+            launcher.setenv('DISPLAY_SLEEP_EVENT', String(eventName), true);
+            launcher.setenv('DISPLAY_SLEEP_TIMESTAMP', ts, true);
+            launcher.setenv('DISPLAY_SLEEP_STATE_FILE', getSleepStatePath(), true);
+
+            const proc = launcher.spawnv([hookPath, String(eventName), ts]);
+            const startUs = GLib.get_monotonic_time();
+            const hookCancellable = new Gio.Cancellable();
+
+            const entry = {
+                hookName,
+                eventName,
+                proc,
+                cancellable: hookCancellable,
+                timeoutId: 0,
+                timedOut: false,
+                startUs,
+            };
+
+            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+                entry.timeoutId = 0;
+                entry.timedOut = true;
+                const durationMs = Math.max(0, Math.round((GLib.get_monotonic_time() - entry.startUs) / 1000));
+                logStructured('warn', 'hook_timeout', {
+                    hook: hookName,
+                    event: eventName,
+                    timeout_ms: timeoutMs,
+                    duration_ms: durationMs,
+                });
+                try {
+                    proc.force_exit();
+                } catch (killErr) {
+                    logStructured('error', 'hook_force_exit_failed', {
+                        hook: hookName,
+                        event: eventName,
+                        error: killErr,
+                    });
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+
+            this._activeHooks.set(hookName, entry);
+            logStructured('info', 'hook_started', {
+                hook: hookName,
+                event: eventName,
+                path: hookPath,
+                timeout_ms: timeoutMs,
+            });
+
+            proc.wait_async(hookCancellable, (source, res) => {
+                if (entry.timeoutId) {
+                    GLib.Source.remove(entry.timeoutId);
+                    entry.timeoutId = 0;
+                }
+                if (this._activeHooks?.get(hookName) === entry)
+                    this._activeHooks.delete(hookName);
+
+                const durationMs = Math.max(0, Math.round((GLib.get_monotonic_time() - entry.startUs) / 1000));
+                try {
+                    source.wait_finish(res);
+                } catch (err) {
+                    if (isCancelledError(err))
+                        return;
+                    logStructured('error', 'hook_wait_failed', {
+                        hook: hookName,
+                        event: eventName,
+                        duration_ms: durationMs,
+                        error: err,
+                    });
+                    return;
+                }
+
+                if (entry.timedOut) {
+                    logStructured('warn', 'hook_terminated', {
+                        hook: hookName,
+                        event: eventName,
+                        reason: 'timeout',
+                        duration_ms: durationMs,
+                    });
+                } else if (source.get_successful()) {
+                    logStructured('info', 'hook_completed', {
+                        hook: hookName,
+                        event: eventName,
+                        exit_code: 0,
+                        duration_ms: durationMs,
+                    });
+                } else {
+                    const exitCode = source.get_if_exited?.() ? source.get_exit_status() : null;
+                    const termSig = source.get_if_signaled?.() ? source.get_term_sig() : null;
+                    logStructured('error', 'hook_failed', {
+                        hook: hookName,
+                        event: eventName,
+                        exit_code: exitCode,
+                        signal: termSig,
+                        duration_ms: durationMs,
+                    });
+                }
+            });
+
+            return true;
+        } catch (e) {
+            logStructured('error', 'hook_launch_failed', {
+                hook: hookName,
+                event: eventName,
+                error: e,
+            });
+            return false;
+        }
+    }
+
+    _syncInitialPowerSaveMode() {
+        if (!this._enabled)
+            return;
+        const cancellable = this._cancellable;
+        Gio.DBus.session.call(
+            DISPLAY_CONFIG_BUS,
+            DISPLAY_CONFIG_PATH,
+            DBUS_PROPS_IFACE,
+            'Get',
+            new GLib.Variant('(ss)', [DISPLAY_CONFIG_BUS, 'PowerSaveMode']),
+            new GLib.VariantType('(v)'),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            cancellable,
+            (conn, res) => {
+                try {
+                    const [rawVariant] = conn.call_finish(res).deep_unpack();
+                    if (!this._enabled || !this._propsSignalId)
+                        return;
+                    const mode = unpackPowerSaveMode(rawVariant);
+                    if (mode === null)
+                        return;
+                    if (mode !== 0 && !this._sleeping) {
+                        this._deviceCache?.clear();
+                        this._sleeping = true;
+                        this._sleepStartedUs = GLib.get_monotonic_time();
+                        if (mode !== DEEP_SLEEP_MODE)
+                            this._setPowerSaveMode(DEEP_SLEEP_MODE);
+                        this._armWakeWatch(true);
+                    }
+                } catch (e) {
+                    if (isCancelledError(e))
+                        return;
+                    logStructured('error', 'initial_power_save_query_failed', {error: e});
+                }
+            }
+        );
     }
 
     _disconnectStageWatch() {
         if (this._stageEventId) {
-            global.stage.disconnect(this._stageEventId);
+            global.stage?.disconnect(this._stageEventId);
             this._stageEventId = 0;
         }
         this._wakeArmed = false;
@@ -317,13 +645,15 @@ export default class DisplaySleepExtension extends Extension {
         if (!node || !node.startsWith('/dev/input/event'))
             return false;
 
-        if (this._deviceCache.has(node))
-            return this._deviceCache.get(node);
+        const cacheKey = `${node}\0${name}`;
+        if (this._deviceCache?.has(cacheKey))
+            return this._deviceCache.get(cacheKey);
 
         let isPhysical = false;
         try {
             const eventName = GLib.path_get_basename(node);
-            const sysClassPath = `/sys/class/input/${eventName}`;
+            const sysInputDir = GLib.getenv('DISPLAY_SLEEP_SYS_INPUT_DIR') || '/sys/class/input';
+            const sysClassPath = GLib.build_filenamev([sysInputDir, eventName]);
             const resolved = GLib.file_read_link(sysClassPath) || '';
             if (!resolved.includes('/devices/virtual/')) {
                 const phys = readAsciiFile(`${sysClassPath}/device/phys`);
@@ -333,16 +663,19 @@ export default class DisplaySleepExtension extends Extension {
                     isPhysical = true;
             }
         } catch (e) {
-            console.error('[display-sleep] Failed to inspect input sysfs node:', e);
+            logStructured('error', 'sysfs_inspect_failed', {node, error: e});
+            return false;
         }
 
-        this._deviceCache.set(node, isPhysical);
+        this._deviceCache?.set(cacheKey, isPhysical);
         return isPhysical;
     }
 
     _isPhysicalWakeEvent(event) {
         const flags = event.get_flags?.() ?? 0;
-        if (flags & Clutter.EventFlags.FLAG_SYNTHETIC)
+        const syntheticFlag = Clutter.EventFlags?.FLAG_SYNTHETIC ?? 0;
+        const repeatedFlag = Clutter.EventFlags?.FLAG_REPEATED ?? 0;
+        if (syntheticFlag && (flags & syntheticFlag))
             return false;
         if (event.is_pointer_emulated?.())
             return false;
@@ -350,7 +683,7 @@ export default class DisplaySleepExtension extends Extension {
         const eventType = event.type();
         switch (eventType) {
         case Clutter.EventType.KEY_PRESS: {
-            if (flags & Clutter.EventFlags.FLAG_REPEATED)
+            if (repeatedFlag && (flags & repeatedFlag))
                 return false;
             const keyCode = event.get_key_code?.() ?? 0;
             if (keyCode <= 0)
@@ -375,9 +708,14 @@ export default class DisplaySleepExtension extends Extension {
             try {
                 if (typeof event.get_coords === 'function') {
                     const [x, y] = event.get_coords();
-                    if (this._lastCoords)
-                        stepPx = Math.hypot(x - this._lastCoords[0], y - this._lastCoords[1]);
-                    this._lastCoords = [x, y];
+                    if (Number.isFinite(x) && Number.isFinite(y)) {
+                        if (this._lastCoords) {
+                            const delta = Math.hypot(x - this._lastCoords[0], y - this._lastCoords[1]);
+                            if (Number.isFinite(delta))
+                                stepPx = delta;
+                        }
+                        this._lastCoords = [x, y];
+                    }
                 }
             } catch {
                 // Ignore malformed motion coordinate queries
@@ -392,6 +730,8 @@ export default class DisplaySleepExtension extends Extension {
     }
 
     _onDisplayPropsChanged(params) {
+        if (!this._enabled)
+            return;
         try {
             const [, changed] = params.deep_unpack();
             if (!changed || !Object.prototype.hasOwnProperty.call(changed, 'PowerSaveMode'))
@@ -401,34 +741,28 @@ export default class DisplaySleepExtension extends Extension {
                 return;
             if (mode === 0 && this._sleeping) {
                 // Defer briefly so any simultaneous physical wake stamp or event settles first.
-                if (this._reassertTimeoutId)
-                    GLib.Source.remove(this._reassertTimeoutId);
+                this._scheduleTimer('_reassertTimeoutId', SPURIOUS_WAKE_RECHECK_MS, () => {
+                    if (!this._sleeping)
+                        return;
 
-                this._reassertTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    SPURIOUS_WAKE_RECHECK_MS,
-                    () => {
-                        this._reassertTimeoutId = 0;
-                        if (!this._sleeping)
-                            return GLib.SOURCE_REMOVE;
-
-                        if (hasRecentExternalPhysicalWake(this._sleepStartedUs)) {
-                            this._sleeping = false;
-                            this._clearTimers();
-                            this._disconnectStageWatch();
-                            writeSleepState('awake');
-                            runUserHook('on-wake', 'wake');
-                            return GLib.SOURCE_REMOVE;
-                        }
-
-                        // Spurious non-physical wake: force monitors back into deep DPMS sleep.
-                        console.log('[display-sleep] Blocked spurious non-physical wake; re-asserting PowerSaveMode=3');
-                        this._setPowerSaveMode(DEEP_SLEEP_MODE);
-                        return GLib.SOURCE_REMOVE;
+                    if (hasRecentExternalPhysicalWake(this._sleepStartedUs)) {
+                        this._sleeping = false;
+                        this._clearTimers();
+                        this._disconnectStageWatch();
+                        writeSleepState('awake');
+                        this._runUserHook('on-wake', 'wake');
+                        return;
                     }
-                );
+
+                    // Spurious non-physical wake: force monitors back into deep DPMS sleep.
+                    logStructured('info', 'spurious_wake_blocked', {
+                        reassert_mode: DEEP_SLEEP_MODE,
+                    });
+                    this._setPowerSaveMode(DEEP_SLEEP_MODE);
+                });
             } else if (mode !== 0 && !this._sleeping) {
                 // Attach to external display sleep (e.g. idle blanking) without firing on-sleep hook.
+                this._deviceCache?.clear();
                 this._sleeping = true;
                 this._sleepStartedUs = GLib.get_monotonic_time();
                 if (mode !== DEEP_SLEEP_MODE)
@@ -440,51 +774,53 @@ export default class DisplaySleepExtension extends Extension {
                 this._setPowerSaveMode(DEEP_SLEEP_MODE);
             }
         } catch (e) {
-            console.error('[display-sleep] Failed to parse PropertiesChanged:', e);
+            logStructured('error', 'props_changed_parse_failed', {error: e});
         }
     }
 
     _triggerSleep() {
+        if (!this._enabled)
+            return;
+
         const menu = Main.panel.statusArea.quickSettings?.menu;
         if (menu?.isOpen)
             menu.close();
 
         this._clearTimers();
         this._disconnectStageWatch();
-        this._deviceCache.clear();
+        this._deviceCache?.clear();
 
         // Wait briefly so pointer release and menu close do not immediately wake the displays.
-        this._timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SLEEP_DELAY_MS, () => {
-            this._timeoutId = 0;
+        this._scheduleTimer('_timeoutId', SLEEP_DELAY_MS, () => {
             this._sleeping = true;
             this._sleepStartedUs = GLib.get_monotonic_time();
             this._setPowerSaveMode(DEEP_SLEEP_MODE, ok => {
+                if (!this._enabled || !this._sleeping)
+                    return;
                 if (ok) {
                     writeSleepState('sleeping');
-                    runUserHook('on-sleep', 'sleep');
+                    this._runUserHook('on-sleep', 'sleep');
                     this._armWakeWatch();
                 } else {
                     this._sleeping = false;
                 }
             });
-            return GLib.SOURCE_REMOVE;
         });
     }
 
     _armWakeWatch(immediate = false) {
-        if (this._armWakeTimeoutId) {
-            GLib.Source.remove(this._armWakeTimeoutId);
-            this._armWakeTimeoutId = 0;
-        }
+        this._clearTimer('_armWakeTimeoutId');
+        if (!this._enabled)
+            return;
 
         const connectStage = () => {
-            if (!this._sleeping)
+            if (!this._enabled || !this._sleeping)
                 return;
 
             this._disconnectStageWatch();
             this._wakeArmed = true;
             this._stageEventId = global.stage.connect('captured-event', (_actor, event) => {
-                if (!this._sleeping || !this._wakeArmed)
+                if (!this._enabled || !this._sleeping || !this._wakeArmed)
                     return Clutter.EVENT_PROPAGATE;
                 if (this._isPhysicalWakeEvent(event))
                     this._wakeDisplays();
@@ -498,28 +834,25 @@ export default class DisplaySleepExtension extends Extension {
         }
 
         // Brief settle window so DPMS off transition jitter does not trigger immediate wake.
-        this._armWakeTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_ARM_DELAY_MS, () => {
-            this._armWakeTimeoutId = 0;
-            connectStage();
-            return GLib.SOURCE_REMOVE;
-        });
+        this._scheduleTimer('_armWakeTimeoutId', WAKE_ARM_DELAY_MS, connectStage);
     }
 
     _wakeDisplays() {
+        if (!this._enabled)
+            return;
+
         this._sleeping = false;
         this._clearTimers();
         this._disconnectStageWatch();
         writePhysicalWakeStamp();
         writeSleepState('awake');
-        runUserHook('on-wake', 'wake');
+        this._runUserHook('on-wake', 'wake');
 
         this._setPowerSaveMode(0, ok => {
-            if (!ok)
+            if (!ok || !this._enabled || this._sleeping)
                 return;
-            this._wakeVerifyTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_VERIFY_DELAY_MS, () => {
-                this._wakeVerifyTimeoutId = 0;
+            this._scheduleTimer('_wakeVerifyTimeoutId', WAKE_VERIFY_DELAY_MS, () => {
                 this._verifyAwake();
-                return GLib.SOURCE_REMOVE;
             });
         });
 
@@ -527,14 +860,15 @@ export default class DisplaySleepExtension extends Extension {
             if (Main.screenShield.locked)
                 Main.screenShield._wakeUpScreen?.();
             else
-                Main.screenShield.deactivate(false);
+                Main.screenShield.deactivate?.(false);
         }
     }
 
     _verifyAwake() {
-        if (this._sleeping)
+        if (!this._enabled || this._sleeping)
             return;
 
+        const cancellable = this._cancellable;
         Gio.DBus.session.call(
             DISPLAY_CONFIG_BUS,
             DISPLAY_CONFIG_PATH,
@@ -544,21 +878,31 @@ export default class DisplaySleepExtension extends Extension {
             new GLib.VariantType('(v)'),
             Gio.DBusCallFlags.NONE,
             -1,
-            null,
+            cancellable,
             (conn, res) => {
                 try {
                     const [rawVariant] = conn.call_finish(res).deep_unpack();
+                    if (!this._enabled || this._sleeping)
+                        return;
                     const mode = unpackPowerSaveMode(rawVariant);
-                    if (mode !== null && mode !== 0 && !this._sleeping)
+                    if (mode !== null && mode !== 0)
                         this._setPowerSaveMode(0);
                 } catch (e) {
-                    console.error('[display-sleep] Failed to verify PowerSaveMode:', e);
+                    if (isCancelledError(e))
+                        return;
+                    logStructured('error', 'verify_power_save_failed', {error: e});
                 }
             }
         );
     }
 
     _setPowerSaveMode(mode, onDone = null) {
+        if (!this._enabled) {
+            if (onDone)
+                onDone(false);
+            return;
+        }
+        const cancellable = this._cancellable;
         Gio.DBus.session.call(
             DISPLAY_CONFIG_BUS,
             DISPLAY_CONFIG_PATH,
@@ -572,15 +916,19 @@ export default class DisplaySleepExtension extends Extension {
             null,
             Gio.DBusCallFlags.NONE,
             -1,
-            null,
+            cancellable,
             (conn, res) => {
                 let ok = false;
                 try {
                     conn.call_finish(res);
                     ok = true;
                 } catch (e) {
-                    console.error('[display-sleep] Failed to set PowerSaveMode:', e);
+                    if (isCancelledError(e))
+                        return;
+                    logStructured('error', 'set_power_save_failed', {mode, error: e});
                 }
+                if (!this._enabled)
+                    return;
                 if (onDone)
                     onDone(ok);
             }
