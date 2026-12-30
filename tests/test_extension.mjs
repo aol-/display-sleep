@@ -107,7 +107,7 @@ try {
         assertEq(metadata.uuid, 'display-sleep@yuup.com', 'uuid');
         assert(typeof metadata.name === 'string' && metadata.name.length > 0, 'name non-empty');
         assert(typeof metadata.description === 'string' && metadata.description.length > 0, 'description non-empty');
-        assert(Number.isInteger(metadata.version) && metadata.version >= 7, 'version >= 7');
+        assert(Number.isInteger(metadata.version) && metadata.version >= 8, 'version >= 8');
         assert(Array.isArray(metadata['shell-version']), 'shell-version array');
         for (const v of ['47', '48', '49', '50', '51'])
             assert(metadata['shell-version'].includes(v), `shell-version includes ${v}`);
@@ -120,9 +120,11 @@ try {
     // Build mock environment in /tmp so we import the REAL extension.js inside GJS SpiderMonkey
     const runtimeDir = GLib.build_filenamev([tmpDir, 'runtime']);
     const configDir = GLib.build_filenamev([tmpDir, 'config']);
+    const cacheDir = GLib.build_filenamev([tmpDir, 'cache']);
     const sysInputDir = GLib.build_filenamev([tmpDir, 'sys_input']);
     GLib.mkdir_with_parents(runtimeDir, 0o700);
     GLib.mkdir_with_parents(GLib.build_filenamev([configDir, 'display-sleep']), 0o755);
+    GLib.mkdir_with_parents(cacheDir, 0o700);
     GLib.mkdir_with_parents(sysInputDir, 0o755);
 
     // Setup mocked sysfs entries:
@@ -155,6 +157,7 @@ try {
         env: {
             XDG_RUNTIME_DIR: runtimeDir,
             XDG_CONFIG_HOME: configDir,
+            XDG_CACHE_HOME: cacheDir,
             DISPLAY_SLEEP_SYS_INPUT_DIR: sysInputDir,
             DISPLAY_SLEEP_HOOK_TIMEOUT_MS: '15000',
         },
@@ -222,6 +225,10 @@ try {
                 if (GLib.file_test(hp, GLib.FileTest.EXISTS))
                     rmRf(hp);
             }
+            const cacheSub = GLib.build_filenamev([cacheDir, 'display-sleep']);
+            if (GLib.file_test(cacheSub, GLib.FileTest.EXISTS) || GLib.file_test(cacheSub, GLib.FileTest.IS_SYMLINK))
+                rmRf(cacheSub);
+            this.env.XDG_CACHE_HOME = cacheDir;
         },
         fireTimer(id) {
             const entry = this.activeTimers.get(id);
@@ -329,8 +336,14 @@ export class QuickToggle {
     constructor(props) {
         this._init(props);
     }
-    _init(props) {
+    _init(props = {}) {
         this.props = props;
+        this.title = props.title ?? '';
+        this.subtitle = props.subtitle ?? '';
+        this.iconName = props.iconName ?? '';
+        this.toggleMode = Boolean(props.toggleMode);
+        this.checked = false;
+        this.accessible_name = '';
         this.destroyed = false;
     }
     connect(sig, cb) {
@@ -360,11 +373,31 @@ export class SystemIndicator {
     constructor(...args) {
         this.quickSettingsItems = [];
         this.destroyed = false;
+        this._indHandlers = new Map();
+        this._nextIndId = 1;
         this._init(...args);
     }
     _init() {}
+    connect(sig, cb) {
+        const id = this._nextIndId++;
+        this._indHandlers.set(id, {sig, cb});
+        return id;
+    }
+    disconnect(id) {
+        if (!this._indHandlers.delete(id))
+            throw new Error('Unknown indicator disconnect: ' + id);
+    }
+    emit(sig) {
+        for (const entry of [...this._indHandlers.values()]) {
+            if (entry.sig === sig)
+                entry.cb(this);
+        }
+    }
     destroy() {
-        this.destroyed = true;
+        if (!this.destroyed) {
+            this.destroyed = true;
+            this.emit('destroy');
+        }
     }
 }
 `);
@@ -892,6 +925,251 @@ export default new Proxy(RealGio, {
 
         ext.disable();
         rmRf(transientPath);
+    });
+
+    // 10. Wave 4: Atomic 0o600 runtime telemetry snapshot + Quick Settings subtitle/accessible-state sync
+    runTest('atomic 0600 telemetry snapshot & Quick Settings subtitle/accessible-state sync across transitions', () => {
+        harness.reset();
+        const ext = new DisplaySleepExtension();
+        ext.enable();
+
+        const statusPath = extMod.getTelemetryStatusPath();
+        const statusDir = extMod.getTelemetryDirPath();
+        assert(statusPath.startsWith(cacheDir), 'telemetry status.json written inside isolated XDG_CACHE_HOME');
+        assert(GLib.file_test(statusPath, GLib.FileTest.IS_REGULAR), 'status.json created on enable');
+
+        // Verify exact POSIX permissions: 0600 on status.json and 0700 on parent dir
+        const fileMode = Gio.File.new_for_path(statusPath)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint32('unix::mode') & 0o777;
+        const dirMode = Gio.File.new_for_path(statusDir)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint32('unix::mode') & 0o777;
+        assertEq(fileMode, 0o600, 'status.json mode is 0600');
+        assertEq(dirMode, 0o700, 'telemetry dir mode is 0700');
+
+        const toggle = ext._indicator._toggle;
+        assertEq(toggle.subtitle, 'Deep DPMS Off', 'initial subtitle');
+        assertEq(toggle.checked, false, 'initial checked false');
+        assert(toggle.accessible_name.includes('Deep DPMS Off'), 'initial accessible_name');
+
+        // 1. Click Sleep Displays -> arming state
+        toggle.emitClicked();
+        assertEq(toggle.subtitle, 'Sleeping…', 'arming subtitle');
+        assertEq(toggle.checked, true, 'arming checked true');
+        let snap = JSON.parse(readText(statusPath));
+        assertEq(snap.state, 'arming', 'telemetry arming state');
+
+        // 2. Sleep delay fires -> sleeping (pre-arm)
+        harness.fireAllFakeTimers();
+        assertEq(toggle.subtitle, 'DPMS Off', 'sleeping pre-arm subtitle');
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.state, 'sleeping', 'telemetry sleeping');
+        assertEq(snap.transition_count, 1, 'transition_count=1');
+        assertEq(snap.sleep_count, 1, 'sleep_count=1');
+        assertEq(snap.last_sleep_source, 'manual', 'manual sleep source');
+
+        // 3. Arm delay fires -> DPMS Off • Armed
+        harness.fireAllFakeTimers();
+        assertEq(toggle.subtitle, 'DPMS Off • Armed', 'armed subtitle');
+        assert(toggle.accessible_name.includes('physical wake armed'), 'armed accessible_name');
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.wake_armed, true, 'telemetry wake_armed=true');
+
+        // 4. Spurious wake blocked increments telemetry counter
+        harness.dbusPowerSaveMode = 0;
+        harness.emitPropsChanged(0);
+        harness.fireAllFakeTimers();
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.spurious_wakes_blocked, 1, 'spurious_wakes_blocked=1');
+
+        // 5. Physical keyboard wake updates subtitle + telemetry last_wake
+        const usbKbd = makeDevice({type: Clutter.InputDeviceType.KEYBOARD_DEVICE, name: 'Keychron K2', node: '/dev/input/event0'});
+        harness.emitStageEvent(makeEvent({type: Clutter.EventType.KEY_PRESS, device: usbKbd}));
+        assertEq(toggle.subtitle, 'Last wake: Keyboard', 'post-wake subtitle Keyboard');
+        assertEq(toggle.checked, false, 'post-wake checked false');
+        assert(toggle.accessible_name.includes('Keyboard'), 'post-wake accessible_name');
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.state, 'awake', 'telemetry awake');
+        assertEq(snap.transition_count, 2, 'transition_count=2');
+        assertEq(snap.wake_count, 1, 'wake_count=1');
+        assertEq(snap.last_wake.source, 'physical_key', 'last_wake.source=physical_key');
+        assertEq(snap.last_wake.device_class, 'keyboard', 'last_wake.device_class=keyboard');
+        assert(typeof snap.last_wake.at === 'string' && snap.last_wake.at.length > 0, 'last_wake.at set');
+
+        // 6. Second sleep + mouse motion wake + disable-while-sleeping preserves sleeping telemetry
+        toggle.emitClicked();
+        harness.fireAllFakeTimers();
+        harness.fireAllFakeTimers();
+        const usbMouse = makeDevice({type: Clutter.InputDeviceType.POINTER_DEVICE, name: 'Logitech G Pro', node: '/dev/input/event1'});
+        harness.emitStageEvent(makeEvent({type: Clutter.EventType.MOTION, device: usbMouse, coords: [0, 0]}));
+        harness.emitStageEvent(makeEvent({type: Clutter.EventType.MOTION, device: usbMouse, coords: [30, 0]}));
+        assertEq(toggle.subtitle, 'Last wake: Mouse', 'post-wake subtitle Mouse');
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.transition_count, 4, 'transition_count=4');
+        assertEq(snap.last_wake.source, 'physical_motion', 'last_wake.source=physical_motion');
+        assertEq(snap.last_wake.device_class, 'pointer', 'last_wake.device_class=pointer');
+
+        // Enter sleep and disable() -> telemetry MUST remain 'sleeping' (never falsified to 'awake')
+        toggle.emitClicked();
+        harness.fireAllFakeTimers();
+        ext.disable();
+        snap = JSON.parse(readText(statusPath));
+        assertEq(snap.state, 'sleeping', 'disable() while sleeping preserves sleeping telemetry');
+    });
+
+    // 11. Wave 4: Hook exit status & duration_ms recorded in status.json + symlink/unwritable cache throw-safety
+    runTest('telemetry records on-sleep/on-wake hook outcomes and stays throw-safe on symlinks/bad cache paths', () => {
+        harness.reset();
+        harness.realTimeouts = true;
+        const ext = new DisplaySleepExtension();
+        ext.enable();
+
+        const hookDir = GLib.build_filenamev([configDir, 'display-sleep']);
+        const onSleepPath = GLib.build_filenamev([hookDir, 'on-sleep']);
+        const onWakePath = GLib.build_filenamev([hookDir, 'on-wake']);
+        writeText(onSleepPath, '#!/bin/sh\nexit 0\n');
+        chmodExe(onSleepPath);
+        writeText(onWakePath, '#!/bin/sh\nexit 9\n');
+        chmodExe(onWakePath);
+
+        assertEq(ext._runUserHook('on-sleep', 'sleep'), true, 'on-sleep hook started');
+        assertEq(ext._runUserHook('on-wake', 'wake'), true, 'on-wake hook started');
+        const done = drainMainContext(2500, () => {
+            const snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+            return snap.hooks['on-sleep']?.status === 'completed' &&
+                snap.hooks['on-wake']?.status === 'failed';
+        });
+        assert(done, 'both hook results persisted to status.json');
+
+        const snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.hooks['on-sleep'].ok, true, 'on-sleep ok=true');
+        assertEq(snap.hooks['on-sleep'].exit_code, 0, 'on-sleep exit_code=0');
+        assert(Number.isFinite(snap.hooks['on-sleep'].duration_ms), 'on-sleep duration_ms numeric');
+        assertEq(snap.hooks['on-wake'].ok, false, 'on-wake ok=false');
+        assertEq(snap.hooks['on-wake'].exit_code, 9, 'on-wake exit_code=9');
+        assert(Number.isFinite(snap.hooks['on-wake'].duration_ms), 'on-wake duration_ms numeric');
+
+        // Symlinked status.json target rejected safely without throwing or following symlink
+        const outsideTarget = GLib.build_filenamev([tmpDir, 'outside.txt']);
+        writeText(outsideTarget, 'UNTOUCHED\n');
+        const statusPath = extMod.getTelemetryStatusPath();
+        Gio.File.new_for_path(statusPath).delete(null);
+        Gio.File.new_for_path(statusPath).make_symbolic_link(outsideTarget, null);
+        assertEq(extMod.writeTelemetrySnapshot({state: 'awake'}), false, 'symlink target rejected');
+        assertEq(readText(outsideTarget), 'UNTOUCHED\n', 'symlink target not overwritten');
+
+        // Unwritable/non-directory XDG_CACHE_HOME fails gracefully without throwing
+        const fileAsCache = GLib.build_filenamev([tmpDir, 'not-a-dir']);
+        writeText(fileAsCache, 'blocker\n');
+        harness.env.XDG_CACHE_HOME = fileAsCache;
+        assertEq(extMod.writeTelemetrySnapshot({state: 'awake'}), false, 'file-as-cache returns false without throwing');
+
+        // Indicator C-side 'destroy' signal cleans up clicked handler cleanly
+        ext._indicator.emit('destroy');
+        assertEq(harness.toggleHandlers.size, 0, 'C-side destroy cleaned toggle clicked signal');
+        ext.disable();
+    });
+
+    // 12. Wave 4 Cycle 2 regression tests: async lock/unlock telemetry preservation, 0644->0600 tightening,
+    //     re-entrant _triggerSleep guard, relative XDG_CACHE_HOME rejection, disable-while-arming, invalid snapshot
+    runTest('Cycle 2 hardening: async lock/unlock preservation, 0644->0600 tightening, re-entrant sleep, relative XDG, arming disable & invalid payload', () => {
+        harness.reset();
+
+        // (a) Invalid snapshot payloads rejected cleanly without writing "undefined\n"
+        assertEq(extMod.writeTelemetrySnapshot(undefined), false, 'undefined snapshot rejected');
+        assertEq(extMod.writeTelemetrySnapshot(null), false, 'null snapshot rejected');
+        assertEq(extMod.writeTelemetrySnapshot([1, 2, 3]), false, 'array snapshot rejected');
+        assert(!GLib.file_test(extMod.getTelemetryStatusPath(), GLib.FileTest.EXISTS),
+            'no status.json written on invalid snapshot');
+
+        // (b) Pre-existing 0644 status.json tightened to 0600 on overwrite
+        const statusPath = extMod.getTelemetryStatusPath();
+        writeText(statusPath, '{"stale":true}\n');
+        Gio.File.new_for_path(statusPath).set_attribute_uint32(
+            'unix::mode', 0o644, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null
+        );
+        const modeBefore = Gio.File.new_for_path(statusPath)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint32('unix::mode') & 0o777;
+        assertEq(modeBefore, 0o644, 'pre-existing status.json starts 0644');
+        assertEq(extMod.writeTelemetrySnapshot({schema_version: 1, state: 'awake'}), true, 'overwrite succeeded');
+        const modeAfter = Gio.File.new_for_path(statusPath)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint32('unix::mode') & 0o777;
+        assertEq(modeAfter, 0o600, 'pre-existing 0644 status.json tightened to 0600');
+
+        // (c) Relative XDG_CACHE_HOME ignored per XDG Base Directory Spec
+        harness.env.XDG_CACHE_HOME = 'relative/cache/path';
+        const resolvedDir = extMod.getTelemetryDirPath();
+        assert(GLib.path_is_absolute(resolvedDir), 'relative XDG_CACHE_HOME ignored in favor of absolute path');
+        assert(!resolvedDir.includes('relative/cache/path'), 'relative path not used');
+        harness.env.XDG_CACHE_HOME = cacheDir;
+
+        // (d) Re-entrant _triggerSleep() while arming or sleeping is a no-op (does not disarm wake watch or double-count)
+        harness.reset();
+        const ext = new DisplaySleepExtension();
+        ext.enable();
+        const toggle = ext._indicator._toggle;
+
+        toggle.emitClicked(); // arming
+        assertEq(ext._armingSleep, true, 'arming');
+        const timerId1 = ext._timeoutId;
+        toggle.emitClicked(); // re-entrant click while arming
+        assertEq(ext._timeoutId, timerId1, 're-entrant click while arming did not reschedule timer');
+
+        harness.fireAllFakeTimers(); // enters sleep (sleep_count=1)
+        harness.fireAllFakeTimers(); // wake watch armed
+        assertEq(ext._sleeping, true, 'sleeping');
+        assertEq(ext._wakeArmed, true, 'wake armed');
+        assertEq(harness.stageHandlers.size, 1, '1 stage handler');
+
+        harness.menuOpen = true;
+        toggle.emitClicked(); // re-entrant click while sleeping
+        assertEq(harness.menuClosedCount, 1, 'menu still closes');
+        assertEq(ext._armingSleep, false, 'did not set _armingSleep while already sleeping');
+        assertEq(ext._wakeArmed, true, 'stage wake watch stayed armed');
+        assertEq(harness.stageHandlers.size, 1, 'stage handler untouched');
+        let snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.sleep_count, 1, 'sleep_count not double-incremented');
+        assertEq(snap.transition_count, 1, 'transition_count not double-incremented');
+
+        // (e) Async lock/unlock disable() -> enable() while PowerSaveMode=3 preserves sleeping state & counters!
+        ext.disable();
+        snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.state, 'sleeping', 'disable() kept sleeping on disk');
+        assertEq(snap.sleep_count, 1, 'sleep_count=1 before re-enable');
+
+        harness.autoResolveDbus = false;
+        harness.dbusPowerSaveMode = 3;
+        ext.enable();
+        // BEFORE async Get resolves: status.json MUST NOT have been clobbered to 'awake' or zeroed!
+        snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.state, 'sleeping', 'async enable() did not clobber sleeping status.json before Get resolved');
+        assertEq(snap.sleep_count, 1, 'async enable() preserved sleep_count=1 before Get resolved');
+        assertEq(snap.last_sleep_source, 'manual', 'preserved last_sleep_source=manual');
+
+        // Now resolve async Get(PowerSaveMode=3): attaches without double-counting sleep_count!
+        harness.resolvePendingDbusCalls();
+        assertEq(ext._sleeping, true, 'attached to PowerSaveMode=3');
+        assertEq(ext._wakeArmed, true, 'wake armed on attach');
+        snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.state, 'sleeping', 'still sleeping after async attach');
+        assertEq(snap.sleep_count, 1, 'did not double-count sleep_count on attach');
+        assertEq(snap.transition_count, 1, 'did not double-count transition_count on attach');
+        assertEq(snap.last_sleep_source, 'manual', 'preserved original manual sleep source');
+        harness.autoResolveDbus = true;
+        ext.disable();
+
+        // (f) disable() during transient _armingSleep delay persists 'awake' (not stuck at 'arming')
+        harness.reset();
+        ext.enable();
+        ext._indicator._toggle.emitClicked();
+        snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.state, 'arming', 'arming persisted while delay active');
+        ext.disable();
+        snap = JSON.parse(readText(extMod.getTelemetryStatusPath()));
+        assertEq(snap.state, 'awake', 'disable() while arming cleared transient arming state to awake');
     });
 
     extMod.setLogSink(null);

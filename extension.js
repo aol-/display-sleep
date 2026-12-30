@@ -3,8 +3,9 @@
  * Adds a "Sleep Displays" quick button to the Quick Settings menu that puts all
  * monitors into deep DPMS sleep mode (PowerSaveMode = 3 / Off) via Mutter's
  * DisplayConfig D-Bus property, locks deep sleep against spurious non-physical
- * wakes, and wakes displays ONLY on genuine physical mouse or physical keyboard
- * hardware input.
+ * wakes, wakes displays ONLY on genuine physical mouse or physical keyboard
+ * hardware input, syncs Quick Settings subtitle/accessible state, and writes an
+ * atomic 0o600 runtime telemetry snapshot to $XDG_CACHE_HOME/display-sleep/status.json.
  */
 
 import Clutter from 'gi://Clutter';
@@ -27,6 +28,7 @@ export const DEFAULT_HOOK_TIMEOUT_MS = 15_000;
 export const MIN_HOOK_TIMEOUT_MS = 200;
 export const MAX_HOOK_TIMEOUT_MS = 120_000;
 export const ALLOWED_HOOKS = new Set(['on-sleep', 'on-wake']);
+export const TELEMETRY_SCHEMA_VERSION = 1;
 
 // Cumulative pointer travel required within MOTION_WINDOW_US to count as intentional
 // physical mouse movement (filters 1-3px high-DPI optical sensor micro-jitter).
@@ -188,14 +190,163 @@ export function getHookTimeoutMs() {
     return Math.min(MAX_HOOK_TIMEOUT_MS, Math.max(MIN_HOOK_TIMEOUT_MS, parsed));
 }
 
+function getAbsoluteEnvDir(varName) {
+    const raw = (GLib.getenv(varName) || '').trim();
+    if (!raw || !GLib.path_is_absolute(raw))
+        return '';
+    return raw;
+}
+
 export function getPhysicalWakeStampPath() {
-    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
+    const runtimeDir = getAbsoluteEnvDir('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
     return GLib.build_filenamev([runtimeDir, 'yuup-display-physical-wake']);
 }
 
 export function getSleepStatePath() {
-    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
+    const runtimeDir = getAbsoluteEnvDir('XDG_RUNTIME_DIR') || `/run/user/${PosixUid()}`;
     return GLib.build_filenamev([runtimeDir, 'yuup-display-sleep-state']);
+}
+
+export function getTelemetryDirPath() {
+    const envCache = getAbsoluteEnvDir('XDG_CACHE_HOME');
+    const cacheBase = envCache ||
+        GLib.get_user_cache_dir() ||
+        GLib.build_filenamev([GLib.get_home_dir(), '.cache']);
+    return GLib.build_filenamev([cacheBase, 'display-sleep']);
+}
+
+export function getTelemetryStatusPath() {
+    return GLib.build_filenamev([getTelemetryDirPath(), 'status.json']);
+}
+
+export function readTelemetrySnapshot() {
+    try {
+        const dir = getTelemetryDirPath();
+        const target = getTelemetryStatusPath();
+        if (GLib.file_test(dir, GLib.FileTest.IS_SYMLINK) || GLib.file_test(target, GLib.FileTest.IS_SYMLINK))
+            return null;
+        if (!GLib.file_test(target, GLib.FileTest.IS_REGULAR))
+            return null;
+        const [ok, bytes] = GLib.file_get_contents(target);
+        if (!ok || !bytes)
+            return null;
+        const parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+            return null;
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export function writeTelemetrySnapshot(snapshot) {
+    try {
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+            logStructured('warn', 'telemetry_write_skipped', {reason: 'invalid_snapshot'});
+            return false;
+        }
+        const serialized = JSON.stringify(snapshot, null, 2);
+        if (typeof serialized !== 'string') {
+            logStructured('warn', 'telemetry_write_skipped', {reason: 'invalid_snapshot'});
+            return false;
+        }
+
+        const dir = getTelemetryDirPath();
+        const target = getTelemetryStatusPath();
+
+        if (GLib.file_test(dir, GLib.FileTest.IS_SYMLINK)) {
+            logStructured('warn', 'telemetry_write_skipped', {reason: 'symlink_dir', path: dir});
+            return false;
+        }
+        if (GLib.file_test(dir, GLib.FileTest.EXISTS) && !GLib.file_test(dir, GLib.FileTest.IS_DIR)) {
+            logStructured('warn', 'telemetry_write_skipped', {reason: 'not_a_directory', path: dir});
+            return false;
+        }
+
+        const rc = GLib.mkdir_with_parents(dir, 0o700);
+        if (rc !== 0) {
+            logStructured('warn', 'telemetry_write_failed', {reason: 'mkdir_failed', path: dir});
+            return false;
+        }
+
+        try {
+            const dirFile = Gio.File.new_for_path(dir);
+            dirFile.set_attribute_uint32(
+                'unix::mode',
+                0o700,
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch {
+            // Best-effort directory permission tightening
+        }
+
+        if (GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) {
+            logStructured('warn', 'telemetry_write_skipped', {reason: 'symlink_target', path: target});
+            return false;
+        }
+
+        const payload = `${serialized}\n`;
+        if (typeof GLib.file_set_contents_full === 'function' && GLib.FileSetContentsFlags) {
+            GLib.file_set_contents_full(
+                target,
+                payload,
+                GLib.FileSetContentsFlags.CONSISTENT,
+                0o600
+            );
+        } else {
+            const file = Gio.File.new_for_path(target);
+            const bytes = new TextEncoder().encode(payload);
+            file.replace_contents(
+                bytes,
+                null,
+                false,
+                Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION,
+                null
+            );
+        }
+
+        // Explicitly enforce 0600 even when overwriting a pre-existing looser-mode file
+        // (GLib.file_set_contents_full preserves pre-existing POSIX mode bits on overwrite).
+        try {
+            const targetFile = Gio.File.new_for_path(target);
+            targetFile.set_attribute_uint32(
+                'unix::mode',
+                0o600,
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (chmodErr) {
+            logStructured('warn', 'telemetry_chmod_failed', {path: target, error: chmodErr});
+        }
+        return true;
+    } catch (e) {
+        logStructured('warn', 'telemetry_write_failed', {error: e});
+        return false;
+    }
+}
+
+export function formatWakeSourceLabel(source, deviceClass = null) {
+    if (deviceClass === 'keyboard' || source === 'physical_key')
+        return 'Keyboard';
+    if (deviceClass === 'touchpad')
+        return 'Touchpad';
+    if (deviceClass === 'pointer' || source === 'physical_button' || source === 'physical_scroll' || source === 'physical_motion')
+        return 'Mouse';
+    if (source === 'external_physical_stamp' || deviceClass === 'external')
+        return 'External';
+    return 'Physical Input';
+}
+
+export function classifyDeviceClass(device) {
+    const devType = device?.get_device_type?.() ?? -1;
+    if (devType === Clutter.InputDeviceType.KEYBOARD_DEVICE)
+        return 'keyboard';
+    if (devType === Clutter.InputDeviceType.POINTER_DEVICE)
+        return 'pointer';
+    if (devType === Clutter.InputDeviceType.TOUCHPAD_DEVICE)
+        return 'touchpad';
+    return 'unknown';
 }
 
 export function unpackPowerSaveMode(val) {
@@ -256,9 +407,39 @@ class DisplaySleepToggle extends QuickSettings.QuickToggle {
     _init() {
         super._init({
             title: 'Sleep Displays',
+            subtitle: 'Deep DPMS Off',
             iconName: 'weather-clear-night-symbolic',
             toggleMode: false,
         });
+        this.accessible_name = 'Sleep Displays — Deep DPMS Off';
+    }
+
+    syncState({state, wakeArmed, lastWake}) {
+        let subtitle;
+        let accessible;
+        let checked = false;
+
+        if (state === 'arming') {
+            subtitle = 'Sleeping…';
+            accessible = 'Sleep Displays — putting monitors into deep DPMS sleep';
+            checked = true;
+        } else if (state === 'sleeping') {
+            subtitle = wakeArmed ? 'DPMS Off • Armed' : 'DPMS Off';
+            accessible = wakeArmed
+                ? 'Sleep Displays — displays asleep, physical wake armed'
+                : 'Sleep Displays — displays asleep';
+            checked = true;
+        } else {
+            subtitle = lastWake?.source
+                ? `Last wake: ${formatWakeSourceLabel(lastWake.source, lastWake.device_class)}`
+                : 'Deep DPMS Off';
+            accessible = `Sleep Displays — ${subtitle}`;
+            checked = false;
+        }
+
+        this.subtitle = subtitle;
+        this.accessible_name = accessible;
+        this.checked = checked;
     }
 });
 
@@ -266,12 +447,27 @@ const DisplaySleepIndicator = GObject.registerClass(
 class DisplaySleepIndicator extends QuickSettings.SystemIndicator {
     _init(onSleep) {
         super._init();
+        this._cleanedUp = false;
+        this._destroyId = 0;
         this._toggle = new DisplaySleepToggle();
         this._clickedId = this._toggle.connect('clicked', onSleep);
         this.quickSettingsItems.push(this._toggle);
+        if (typeof this.connect === 'function')
+            this._destroyId = this.connect('destroy', () => this._cleanup());
     }
 
-    destroy() {
+    syncState(info) {
+        this._toggle?.syncState(info);
+    }
+
+    _cleanup() {
+        if (this._cleanedUp)
+            return;
+        this._cleanedUp = true;
+        if (this._destroyId && typeof this.disconnect === 'function') {
+            this.disconnect(this._destroyId);
+            this._destroyId = 0;
+        }
         if (this._toggle && this._clickedId) {
             this._toggle.disconnect(this._clickedId);
             this._clickedId = 0;
@@ -281,6 +477,10 @@ class DisplaySleepIndicator extends QuickSettings.SystemIndicator {
             this.quickSettingsItems.length = 0;
         }
         this._toggle = null;
+    }
+
+    destroy() {
+        this._cleanup();
         super.destroy();
     }
 });
@@ -298,14 +498,18 @@ export default class DisplaySleepExtension extends Extension {
         this._reassertTimeoutId = 0;
         this._stageEventId = 0;
         this._propsSignalId = 0;
+        this._armingSleep = false;
         this._sleeping = false;
         this._wakeArmed = false;
+        this._powerSaveMode = 0;
         this._sleepStartedUs = 0;
         this._motionAccumPx = 0;
         this._lastMotionUs = 0;
         this._lastCoords = null;
         this._deviceCache = new Map();
         this._activeHooks = new Map();
+
+        this._telemetry = this._initTelemetryFromDisk();
 
         this._propsSignalId = Gio.DBus.session.signal_subscribe(
             DISPLAY_CONFIG_BUS,
@@ -323,7 +527,56 @@ export default class DisplaySleepExtension extends Extension {
 
         this._indicator = new DisplaySleepIndicator(() => this._triggerSleep());
         Main.panel.statusArea.quickSettings?.addExternalIndicator(this._indicator);
+        // Sync UI immediately, but defer disk persist until _syncInitialPowerSaveMode()
+        // resolves so lock/unlock re-enable never clobbers an active 'sleeping' snapshot.
+        this._syncUiAndTelemetry(false);
         this._syncInitialPowerSaveMode();
+    }
+
+    _initTelemetryFromDisk() {
+        const nonNegInt = val => (Number.isSafeInteger(val) && val >= 0 ? val : 0);
+        const optStr = val => (typeof val === 'string' && val.length > 0 ? val : null);
+        const sanitizeHook = raw => {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+                return null;
+            return {
+                event: optStr(raw.event),
+                status: optStr(raw.status) ?? 'unknown',
+                ok: typeof raw.ok === 'boolean' ? raw.ok : null,
+                exit_code: Number.isSafeInteger(raw.exit_code) ? raw.exit_code : null,
+                signal: Number.isSafeInteger(raw.signal) ? raw.signal : null,
+                reason: optStr(raw.reason),
+                duration_ms: (typeof raw.duration_ms === 'number' && Number.isFinite(raw.duration_ms)) ? raw.duration_ms : null,
+                updated_at: optStr(raw.updated_at),
+            };
+        };
+
+        const prior = readTelemetrySnapshot();
+        this._priorPersistedState = optStr(prior?.state);
+        const priorWake = (prior?.last_wake && typeof prior.last_wake === 'object' && !Array.isArray(prior.last_wake))
+            ? prior.last_wake
+            : null;
+        const priorHooks = (prior?.hooks && typeof prior.hooks === 'object' && !Array.isArray(prior.hooks))
+            ? prior.hooks
+            : null;
+
+        return {
+            transitionCount: nonNegInt(prior?.transition_count),
+            sleepCount: nonNegInt(prior?.sleep_count),
+            wakeCount: nonNegInt(prior?.wake_count),
+            spuriousWakesBlocked: nonNegInt(prior?.spurious_wakes_blocked),
+            lastSleepAt: optStr(prior?.last_sleep_at),
+            lastSleepSource: optStr(prior?.last_sleep_source),
+            lastWake: {
+                source: optStr(priorWake?.source),
+                device_class: optStr(priorWake?.device_class),
+                at: optStr(priorWake?.at),
+            },
+            hooks: {
+                'on-sleep': sanitizeHook(priorHooks?.['on-sleep']),
+                'on-wake': sanitizeHook(priorHooks?.['on-wake']),
+            },
+        };
     }
 
     disable() {
@@ -333,6 +586,8 @@ export default class DisplaySleepExtension extends Extension {
             this._cancellable.cancel();
             this._cancellable = null;
         }
+
+        const wasArmingOnly = this._armingSleep && !this._sleeping;
 
         this._clearTimers();
         this._cleanupHooks();
@@ -345,17 +600,113 @@ export default class DisplaySleepExtension extends Extension {
             this._propsSignalId = 0;
         }
 
-        // Never wake sleeping displays or write a physical wake stamp in disable():
-        // GNOME Shell calls disable() during session-mode transitions (e.g. ScreenShield
-        // 'unlock-dialog' blanking/locking) and extension rebasing while monitors are asleep.
+        // Never wake sleeping displays, write a physical wake stamp, or overwrite
+        // sleeping telemetry with 'awake' in disable(): GNOME Shell calls disable()
+        // during session-mode transitions and extension rebasing while monitors are asleep.
+        // However, if we were only in the transient pre-sleep arming delay (monitors still on),
+        // persist 'awake' so status.json is not left stuck at 'arming'.
+        this._armingSleep = false;
         this._sleeping = false;
         this._wakeArmed = false;
         this._sleepStartedUs = 0;
+        this._priorPersistedState = null;
+
+        if (wasArmingOnly && this._telemetry)
+            writeTelemetrySnapshot(this._buildTelemetrySnapshot());
 
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
         }
+    }
+
+    _currentStateName() {
+        if (this._sleeping)
+            return 'sleeping';
+        if (this._armingSleep)
+            return 'arming';
+        return 'awake';
+    }
+
+    _buildTelemetrySnapshot() {
+        const state = this._currentStateName();
+        return {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            extension_version: this.metadata?.version ?? 8,
+            state,
+            sleeping: Boolean(this._sleeping),
+            wake_armed: Boolean(this._wakeArmed),
+            power_save_mode: this._powerSaveMode,
+            updated_at: isoTimestampNow(),
+            transition_count: this._telemetry.transitionCount,
+            sleep_count: this._telemetry.sleepCount,
+            wake_count: this._telemetry.wakeCount,
+            spurious_wakes_blocked: this._telemetry.spuriousWakesBlocked,
+            last_sleep_at: this._telemetry.lastSleepAt,
+            last_sleep_source: this._telemetry.lastSleepSource,
+            last_wake_at: this._telemetry.lastWake.at,
+            last_wake: {
+                source: this._telemetry.lastWake.source,
+                device_class: this._telemetry.lastWake.device_class,
+                at: this._telemetry.lastWake.at,
+            },
+            hooks: {
+                'on-sleep': this._telemetry.hooks['on-sleep'] ? {...this._telemetry.hooks['on-sleep']} : null,
+                'on-wake': this._telemetry.hooks['on-wake'] ? {...this._telemetry.hooks['on-wake']} : null,
+            },
+        };
+    }
+
+    _syncUiAndTelemetry(persist = true) {
+        if (!this._enabled)
+            return;
+        const state = this._currentStateName();
+        try {
+            this._indicator?.syncState({
+                state,
+                sleeping: this._sleeping,
+                wakeArmed: this._wakeArmed,
+                lastWake: this._telemetry.lastWake,
+            });
+        } catch (e) {
+            logStructured('warn', 'ui_sync_failed', {error: e});
+        }
+        if (persist)
+            writeTelemetrySnapshot(this._buildTelemetrySnapshot());
+    }
+
+    _recordSleepTransition(source) {
+        this._telemetry.transitionCount += 1;
+        this._telemetry.sleepCount += 1;
+        this._telemetry.lastSleepAt = isoTimestampNow();
+        this._telemetry.lastSleepSource = source;
+    }
+
+    _recordWakeTransition(wakeInfo) {
+        const ts = isoTimestampNow();
+        this._telemetry.transitionCount += 1;
+        this._telemetry.wakeCount += 1;
+        this._telemetry.lastWake = {
+            source: wakeInfo?.source ?? 'physical_input',
+            device_class: wakeInfo?.device_class ?? 'unknown',
+            at: ts,
+        };
+    }
+
+    _recordHookTelemetry(hookName, fields) {
+        if (!this._enabled || !ALLOWED_HOOKS.has(hookName) || !this._telemetry)
+            return;
+        this._telemetry.hooks[hookName] = {
+            event: fields.event ?? null,
+            status: fields.status ?? 'unknown',
+            ok: fields.ok ?? null,
+            exit_code: fields.exit_code ?? null,
+            signal: fields.signal ?? null,
+            reason: fields.reason ?? null,
+            duration_ms: fields.duration_ms ?? null,
+            updated_at: isoTimestampNow(),
+        };
+        this._syncUiAndTelemetry(true);
     }
 
     _clearTimer(key) {
@@ -420,7 +771,7 @@ export default class DisplaySleepExtension extends Extension {
         }
 
         try {
-            const configDir = GLib.getenv('XDG_CONFIG_HOME') ||
+            const configDir = getAbsoluteEnvDir('XDG_CONFIG_HOME') ||
                 GLib.get_user_config_dir() ||
                 GLib.build_filenamev([GLib.get_home_dir(), '.config']);
             const hookPath = GLib.build_filenamev([configDir, 'display-sleep', hookName]);
@@ -435,6 +786,13 @@ export default class DisplaySleepExtension extends Extension {
                     path: hookPath,
                     reason: 'not_regular_file',
                 });
+                this._recordHookTelemetry(hookName, {
+                    event: eventName,
+                    status: 'skipped',
+                    ok: false,
+                    reason: 'not_regular_file',
+                    duration_ms: 0,
+                });
                 return false;
             }
 
@@ -444,6 +802,13 @@ export default class DisplaySleepExtension extends Extension {
                     event: eventName,
                     path: hookPath,
                     reason: 'not_executable',
+                });
+                this._recordHookTelemetry(hookName, {
+                    event: eventName,
+                    status: 'skipped',
+                    ok: false,
+                    reason: 'not_executable',
+                    duration_ms: 0,
                 });
                 return false;
             }
@@ -466,6 +831,7 @@ export default class DisplaySleepExtension extends Extension {
             launcher.setenv('DISPLAY_SLEEP_EVENT', String(eventName), true);
             launcher.setenv('DISPLAY_SLEEP_TIMESTAMP', ts, true);
             launcher.setenv('DISPLAY_SLEEP_STATE_FILE', getSleepStatePath(), true);
+            launcher.setenv('DISPLAY_SLEEP_STATUS_FILE', getTelemetryStatusPath(), true);
 
             const proc = launcher.spawnv([hookPath, String(eventName), ts]);
             const startUs = GLib.get_monotonic_time();
@@ -491,6 +857,13 @@ export default class DisplaySleepExtension extends Extension {
                     timeout_ms: timeoutMs,
                     duration_ms: durationMs,
                 });
+                this._recordHookTelemetry(hookName, {
+                    event: eventName,
+                    status: 'timeout',
+                    ok: false,
+                    reason: 'timeout',
+                    duration_ms: durationMs,
+                });
                 try {
                     proc.force_exit();
                 } catch (killErr) {
@@ -504,6 +877,11 @@ export default class DisplaySleepExtension extends Extension {
             });
 
             this._activeHooks.set(hookName, entry);
+            this._recordHookTelemetry(hookName, {
+                event: eventName,
+                status: 'running',
+                ok: null,
+            });
             logStructured('info', 'hook_started', {
                 hook: hookName,
                 event: eventName,
@@ -531,6 +909,13 @@ export default class DisplaySleepExtension extends Extension {
                         duration_ms: durationMs,
                         error: err,
                     });
+                    this._recordHookTelemetry(hookName, {
+                        event: eventName,
+                        status: 'error',
+                        ok: false,
+                        reason: sanitizeLogValue(err),
+                        duration_ms: durationMs,
+                    });
                     return;
                 }
 
@@ -541,10 +926,24 @@ export default class DisplaySleepExtension extends Extension {
                         reason: 'timeout',
                         duration_ms: durationMs,
                     });
+                    this._recordHookTelemetry(hookName, {
+                        event: eventName,
+                        status: 'timeout',
+                        ok: false,
+                        reason: 'timeout',
+                        duration_ms: durationMs,
+                    });
                 } else if (source.get_successful()) {
                     logStructured('info', 'hook_completed', {
                         hook: hookName,
                         event: eventName,
+                        exit_code: 0,
+                        duration_ms: durationMs,
+                    });
+                    this._recordHookTelemetry(hookName, {
+                        event: eventName,
+                        status: 'completed',
+                        ok: true,
                         exit_code: 0,
                         duration_ms: durationMs,
                     });
@@ -558,6 +957,14 @@ export default class DisplaySleepExtension extends Extension {
                         signal: termSig,
                         duration_ms: durationMs,
                     });
+                    this._recordHookTelemetry(hookName, {
+                        event: eventName,
+                        status: 'failed',
+                        ok: false,
+                        exit_code: exitCode,
+                        signal: termSig,
+                        duration_ms: durationMs,
+                    });
                 }
             });
 
@@ -567,6 +974,13 @@ export default class DisplaySleepExtension extends Extension {
                 hook: hookName,
                 event: eventName,
                 error: e,
+            });
+            this._recordHookTelemetry(hookName, {
+                event: eventName,
+                status: 'error',
+                ok: false,
+                reason: sanitizeLogValue(e),
+                duration_ms: 0,
             });
             return false;
         }
@@ -592,20 +1006,32 @@ export default class DisplaySleepExtension extends Extension {
                     if (!this._enabled || !this._propsSignalId)
                         return;
                     const mode = unpackPowerSaveMode(rawVariant);
-                    if (mode === null)
+                    const priorState = this._priorPersistedState;
+                    this._priorPersistedState = null;
+                    if (mode === null) {
+                        this._syncUiAndTelemetry(true);
                         return;
+                    }
+                    this._powerSaveMode = mode;
                     if (mode !== 0 && !this._sleeping) {
                         this._deviceCache?.clear();
+                        this._armingSleep = false;
                         this._sleeping = true;
                         this._sleepStartedUs = GLib.get_monotonic_time();
+                        if (priorState !== 'sleeping')
+                            this._recordSleepTransition('attach');
                         if (mode !== DEEP_SLEEP_MODE)
                             this._setPowerSaveMode(DEEP_SLEEP_MODE);
                         this._armWakeWatch(true);
+                    } else {
+                        this._syncUiAndTelemetry(true);
                     }
                 } catch (e) {
                     if (isCancelledError(e))
                         return;
+                    this._priorPersistedState = null;
                     logStructured('error', 'initial_power_save_query_failed', {error: e});
+                    this._syncUiAndTelemetry(true);
                 }
             }
         );
@@ -671,31 +1097,39 @@ export default class DisplaySleepExtension extends Extension {
         return isPhysical;
     }
 
-    _isPhysicalWakeEvent(event) {
+    _classifyPhysicalWakeEvent(event) {
         const flags = event.get_flags?.() ?? 0;
         const syntheticFlag = Clutter.EventFlags?.FLAG_SYNTHETIC ?? 0;
         const repeatedFlag = Clutter.EventFlags?.FLAG_REPEATED ?? 0;
         if (syntheticFlag && (flags & syntheticFlag))
-            return false;
+            return null;
         if (event.is_pointer_emulated?.())
-            return false;
+            return null;
 
+        const device = event.get_source_device?.();
         const eventType = event.type();
         switch (eventType) {
         case Clutter.EventType.KEY_PRESS: {
             if (repeatedFlag && (flags & repeatedFlag))
-                return false;
+                return null;
             const keyCode = event.get_key_code?.() ?? 0;
             if (keyCode <= 0)
-                return false;
-            return this._isPhysicalKeyboardOrMouse(event.get_source_device?.());
+                return null;
+            if (!this._isPhysicalKeyboardOrMouse(device))
+                return null;
+            return {source: 'physical_key', device_class: classifyDeviceClass(device)};
         }
         case Clutter.EventType.BUTTON_PRESS:
+            if (!this._isPhysicalKeyboardOrMouse(device))
+                return null;
+            return {source: 'physical_button', device_class: classifyDeviceClass(device)};
         case Clutter.EventType.SCROLL:
-            return this._isPhysicalKeyboardOrMouse(event.get_source_device?.());
+            if (!this._isPhysicalKeyboardOrMouse(device))
+                return null;
+            return {source: 'physical_scroll', device_class: classifyDeviceClass(device)};
         case Clutter.EventType.MOTION: {
-            if (!this._isPhysicalKeyboardOrMouse(event.get_source_device?.()))
-                return false;
+            if (!this._isPhysicalKeyboardOrMouse(device))
+                return null;
 
             const nowUs = GLib.get_monotonic_time();
             if (nowUs - this._lastMotionUs > MOTION_WINDOW_US) {
@@ -722,11 +1156,17 @@ export default class DisplaySleepExtension extends Extension {
             }
 
             this._motionAccumPx += stepPx;
-            return this._motionAccumPx >= MOTION_WAKE_THRESHOLD_PX;
+            if (this._motionAccumPx < MOTION_WAKE_THRESHOLD_PX)
+                return null;
+            return {source: 'physical_motion', device_class: classifyDeviceClass(device)};
         }
         default:
-            return false;
+            return null;
         }
+    }
+
+    _isPhysicalWakeEvent(event) {
+        return this._classifyPhysicalWakeEvent(event) !== null;
     }
 
     _onDisplayPropsChanged(params) {
@@ -739,6 +1179,7 @@ export default class DisplaySleepExtension extends Extension {
             const mode = unpackPowerSaveMode(changed.PowerSaveMode);
             if (mode === null)
                 return;
+            this._powerSaveMode = mode;
             if (mode === 0 && this._sleeping) {
                 // Defer briefly so any simultaneous physical wake stamp or event settles first.
                 this._scheduleTimer('_reassertTimeoutId', SPURIOUS_WAKE_RECHECK_MS, () => {
@@ -746,29 +1187,42 @@ export default class DisplaySleepExtension extends Extension {
                         return;
 
                     if (hasRecentExternalPhysicalWake(this._sleepStartedUs)) {
+                        this._armingSleep = false;
                         this._sleeping = false;
+                        this._powerSaveMode = 0;
                         this._clearTimers();
                         this._disconnectStageWatch();
+                        this._recordWakeTransition({
+                            source: 'external_physical_stamp',
+                            device_class: 'external',
+                        });
                         writeSleepState('awake');
+                        this._syncUiAndTelemetry(true);
                         this._runUserHook('on-wake', 'wake');
                         return;
                     }
 
                     // Spurious non-physical wake: force monitors back into deep DPMS sleep.
+                    this._telemetry.spuriousWakesBlocked += 1;
                     logStructured('info', 'spurious_wake_blocked', {
                         reassert_mode: DEEP_SLEEP_MODE,
+                        spurious_wakes_blocked: this._telemetry.spuriousWakesBlocked,
                     });
                     this._setPowerSaveMode(DEEP_SLEEP_MODE);
+                    this._syncUiAndTelemetry(true);
                 });
             } else if (mode !== 0 && !this._sleeping) {
                 // Attach to external display sleep (e.g. idle blanking) without firing on-sleep hook.
                 this._deviceCache?.clear();
+                this._armingSleep = false;
                 this._sleeping = true;
                 this._sleepStartedUs = GLib.get_monotonic_time();
+                this._recordSleepTransition('external');
                 if (mode !== DEEP_SLEEP_MODE)
                     this._setPowerSaveMode(DEEP_SLEEP_MODE);
                 writeSleepState('sleeping');
                 this._armWakeWatch(false);
+                this._syncUiAndTelemetry(true);
             } else if (mode !== 0 && mode !== DEEP_SLEEP_MODE && this._sleeping) {
                 // Upgrade shallow standby/suspend modes to deep hardware DPMS Off.
                 this._setPowerSaveMode(DEEP_SLEEP_MODE);
@@ -786,23 +1240,35 @@ export default class DisplaySleepExtension extends Extension {
         if (menu?.isOpen)
             menu.close();
 
+        if (this._armingSleep || this._sleeping) {
+            this._syncUiAndTelemetry(false);
+            return;
+        }
+
         this._clearTimers();
         this._disconnectStageWatch();
         this._deviceCache?.clear();
+        this._armingSleep = true;
+        this._syncUiAndTelemetry(true);
 
         // Wait briefly so pointer release and menu close do not immediately wake the displays.
         this._scheduleTimer('_timeoutId', SLEEP_DELAY_MS, () => {
+            this._armingSleep = false;
             this._sleeping = true;
             this._sleepStartedUs = GLib.get_monotonic_time();
             this._setPowerSaveMode(DEEP_SLEEP_MODE, ok => {
                 if (!this._enabled || !this._sleeping)
                     return;
                 if (ok) {
+                    this._powerSaveMode = DEEP_SLEEP_MODE;
+                    this._recordSleepTransition('manual');
                     writeSleepState('sleeping');
+                    this._syncUiAndTelemetry(true);
                     this._runUserHook('on-sleep', 'sleep');
                     this._armWakeWatch();
                 } else {
                     this._sleeping = false;
+                    this._syncUiAndTelemetry(true);
                 }
             });
         });
@@ -822,10 +1288,12 @@ export default class DisplaySleepExtension extends Extension {
             this._stageEventId = global.stage.connect('captured-event', (_actor, event) => {
                 if (!this._enabled || !this._sleeping || !this._wakeArmed)
                     return Clutter.EVENT_PROPAGATE;
-                if (this._isPhysicalWakeEvent(event))
-                    this._wakeDisplays();
+                const wakeInfo = this._classifyPhysicalWakeEvent(event);
+                if (wakeInfo)
+                    this._wakeDisplays(wakeInfo);
                 return Clutter.EVENT_PROPAGATE;
             });
+            this._syncUiAndTelemetry(true);
         };
 
         if (immediate) {
@@ -837,15 +1305,19 @@ export default class DisplaySleepExtension extends Extension {
         this._scheduleTimer('_armWakeTimeoutId', WAKE_ARM_DELAY_MS, connectStage);
     }
 
-    _wakeDisplays() {
+    _wakeDisplays(wakeInfo = null) {
         if (!this._enabled)
             return;
 
+        this._armingSleep = false;
         this._sleeping = false;
+        this._powerSaveMode = 0;
         this._clearTimers();
         this._disconnectStageWatch();
+        this._recordWakeTransition(wakeInfo);
         writePhysicalWakeStamp();
         writeSleepState('awake');
+        this._syncUiAndTelemetry(true);
         this._runUserHook('on-wake', 'wake');
 
         this._setPowerSaveMode(0, ok => {
@@ -885,6 +1357,8 @@ export default class DisplaySleepExtension extends Extension {
                     if (!this._enabled || this._sleeping)
                         return;
                     const mode = unpackPowerSaveMode(rawVariant);
+                    if (mode !== null)
+                        this._powerSaveMode = mode;
                     if (mode !== null && mode !== 0)
                         this._setPowerSaveMode(0);
                 } catch (e) {
@@ -922,6 +1396,7 @@ export default class DisplaySleepExtension extends Extension {
                 try {
                     conn.call_finish(res);
                     ok = true;
+                    this._powerSaveMode = mode;
                 } catch (e) {
                     if (isCancelledError(e))
                         return;
